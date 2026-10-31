@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v3.1 — публикует бесплатные игры (раздачи) в сообщество ВК.
+VK Giveaways Bot v3.2 — публикует бесплатные игры (раздачи) в сообщество ВК.
 Источники: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Amazon Prime, Humble,
 Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
 
-Новое в v3.1: ссылка на раздачу передаётся в wall.post через attachments —
-ВК сам рисует превью-карточку с картинкой со страницы раздачи. Загрузка фото
-и пользовательский токен VK_TOKEN_USER больше не нужны.
+Новое в v3.2: с конца сентября 2025 ВК требует перед публикацией ссылки
+вызывать wall.parseAttachedLink — иначе wall.post со ссылкой падает с
+ошибкой link_photo_sizing_rule. Бот теперь: 1) парсит ссылку, 2) публикует
+со сниппетом, 3) если ВК отказал — публикует текстом со ссылкой в тексте.
 
 Запуск: python vk_giveaways_bot.py [--dry-run]
 На GitHub Actions запускается по расписанию (см. vk_giveaways.yml).
@@ -39,8 +40,6 @@ FEEDS = [
     ("LootScraper", "https://feed.eikowagenknecht.com/lootscraper.xml"),
     ("Халява (RU)", "https://vgtimes.ru/rss.xml"),
 ]
-# Если какая-то лента отдаёт 404 — возьмите точную ссылку со страницы
-# https://feed.eikowagenknecht.com/ и замените её в списке выше.
 
 MAX_POSTS_PER_RUN = 5       # максимум постов за один запуск
 POST_DELAY_SECONDS = 0      # пауза между постами (например, 300 = 5 минут)
@@ -163,6 +162,46 @@ def vk_api(method: str, token: str, **params):
         raise RuntimeError(resp["error"].get("error_msg", str(resp["error"])))
     return resp["response"]
 
+_ID_RE = re.compile(r"^-?\d+_\d+$")
+
+def parse_attached_link(token: str, url: str) -> dict:
+    """С конца сентября 2025 ВК требует прогонять ссылку через
+    wall.parseAttachedLink перед wall.post. Метод достаёт со страницы
+    заголовок и картинку для сниппета. Возвращает {'photo_id': ..., 'title': ...}."""
+    out = {}
+    try:
+        resp = vk_api("wall.parseAttachedLink", token, links=json.dumps([url]))
+        data = (resp or {}).get("data") or []
+        if not data:
+            return out
+        el = data[0]
+
+        def walk(x):
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    if k in ("photo", "photo_id") and isinstance(v, str) and _ID_RE.match(v):
+                        out.setdefault("photo_id", v)
+                    if k == "photo" and isinstance(v, dict):
+                        oid = v.get("owner_id") or v.get("id")
+                        pid = v.get("id")
+                        if oid is not None and pid is not None:
+                            out.setdefault("photo_id", f"{oid}_{pid}")
+                    if k == "title" and isinstance(v, str) and v.strip():
+                        out.setdefault("title", v.strip())
+                    walk(v)
+            elif isinstance(x, list):
+                for i in x:
+                    walk(i)
+
+        walk(el)
+        if out.get("photo_id"):
+            print(f"[ok] parseAttachedLink: сниппет с картинкой {out['photo_id']}")
+        else:
+            print("[warn] parseAttachedLink: картинки на странице не нашёл")
+    except Exception as e:
+        print(f"[warn] parseAttachedLink не сработал: {e}")
+    return out
+
 # ============================ Пост ============================
 
 def build_post(rubric: str, item: dict) -> str:
@@ -175,9 +214,8 @@ def build_post(rubric: str, item: dict) -> str:
     parts.append("#\u0440\u0430\u0437\u0434\u0430\u0447\u0430 #\u0445\u0430\u043b\u044f\u0432\u0430")
     return "\n".join(parts)
 
-def vk_post(token: str, group_id: str, message: str, link: str = ""):
-    """Публикует пост. Ссылка передаётся в attachments — тогда ВК сам
-    соберёт превью-карточку с заголовком и обложкой со страницы раздачи."""
+def vk_post(token: str, group_id: str, message: str, link: str = "",
+            link_photo_id: str = "", link_title: str = ""):
     params = {
         "owner_id": -int(group_id),
         "from_group": 1,
@@ -185,8 +223,26 @@ def vk_post(token: str, group_id: str, message: str, link: str = ""):
     }
     if link:
         params["attachments"] = link
+    if link_photo_id:
+        params["link_photo_id"] = link_photo_id
+    if link_title:
+        params["link_title"] = link_title[:100]
     resp = vk_api("wall.post", token, **params)
     return resp["post_id"]
+
+def publish(token: str, group_id: str, text: str, link: str):
+    """Публикует пост со сниппетом; если ВК отказал — повторяет без вложения."""
+    if link:
+        parsed = parse_attached_link(token, link)
+        try:
+            return vk_post(token, group_id, text, link,
+                           parsed.get("photo_id", ""), parsed.get("title", ""))
+        except Exception as e:
+            if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
+                print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
+            else:
+                raise
+    return vk_post(token, group_id, text, "")
 
 # ============================ Дедупликация ============================
 
@@ -215,8 +271,6 @@ def main():
     if not dry_run and (not token or not group_id):
         print("[err] нужны переменные окружения VK_TOKEN и VK_GROUP_ID")
         sys.exit(1)
-
-    print("[ok] превью-карточка: ссылка на раздачу уйдёт в attachments")
 
     seen = load_seen()
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
@@ -256,7 +310,7 @@ def main():
             print(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
             continue
         try:
-            pid = vk_post(token, group_id, text, link)
+            pid = publish(token, group_id, text, link)
             print(f"[ok] пост #{pid} опубликован: {it['title'][:60]}")
             seen.add(item_key(it))
             save_seen(seen)
