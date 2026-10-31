@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v3.2 — публикует бесплатные игры (раздачи) в сообщество ВК.
-Источники: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Amazon Prime, Humble,
-Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
+VK Giveaways Bot v4.3 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
-Новое в v3.2: с конца сентября 2025 ВК требует перед публикацией ссылки
-вызывать wall.parseAttachedLink — иначе wall.post со ссылкой падает с
-ошибкой link_photo_sizing_rule. Бот теперь: 1) парсит ссылку, 2) публикует
-со сниппетом, 3) если ВК отказал — публикует текстом со ссылкой в тексте.
+Раздачи: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Prime Gaming, Humble,
+Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
+Скидки: Steam в трёх регионах (Россия, Казахстан, США) — в посте сравнение цен.
+
+Посты выходят с шагом в сутки: один пост за запуск + запуск раз в день
+по расписанию (см. cron в vk_giveaways.yml).
+
+Ссылка передаётся в wall.post через attachments; если ВК не дал сниппет —
+страховочный пост текстом со ссылкой.
 
 Запуск: python vk_giveaways_bot.py [--dry-run]
-На GitHub Actions запускается по расписанию (см. vk_giveaways.yml).
 
 Переменные окружения:
   VK_TOKEN       — ключ доступа сообщества (используется для wall.post)
@@ -41,16 +43,28 @@ FEEDS = [
     ("Халява (RU)", "https://vgtimes.ru/rss.xml"),
 ]
 
-MAX_POSTS_PER_RUN = 5       # максимум постов за один запуск
-POST_DELAY_SECONDS = 0      # пауза между постами (например, 300 = 5 минут)
-ONLY_FRESH_DAYS = 14        # игнорировать записи старше N дней (в т.ч. при первом запуске)
-SEEN_FILE = "seen.json"     # база уже опубликованных записей
+MAX_POSTS_PER_RUN = 1      # один пост за запуск — посты идут с шагом в сутки
+POST_DELAY_SECONDS = 0     # пауза между постами внутри запуска (при 1 посте не нужна)
+ONLY_FRESH_DAYS = 14       # игнорировать записи старше N дней
+
+SEEN_FILE = "seen.json"
+
+# --- Скидки Steam ---
+# Регионы: (название в посте, cc-код Steam, валюта)
+# cc-код — стандартный country code: ru, kz, us; при желании легко добавить de, tr и т.д.
+STEAM_REGIONS = [
+    ("Россия", "ru", "RUB"),
+    ("Казахстан", "kz", "KZT"),
+    ("США", "us", "USD"),
+]
+STEAM_MIN_DISCOUNT = 60    # минимальная скидка, % (60 = от -60%)
+STEAM_MAX_PER_RUN = 2      # максимум скидок Steam за один запуск
 
 # Слова в заголовке/описании, при которых пост пропускается (lowercase)
-BLOCK_WORDS = []            # пример: ["beta", "playtest"]
+BLOCK_WORDS = []
 
 # Для общих новостных лент: пост публикуется, только если в заголовке
-# есть одно из этих слов (иначе пойдут и обычные новости, а не раздачи).
+# есть одно из этих слов.
 RUBRIC_FILTERS = {
     "Халява (RU)": ["халява", "бесплатн", "раздач"],
 }
@@ -67,7 +81,10 @@ EMOJI = {
     "Google Play": "\U0001F4F1",
     "LootScraper": "\U0001F381",
     "Халява (RU)": "\U0001F381",
+    "Скидки Steam": "\U0001F525",
 }
+
+CURRENCY_SYMBOL = {"RUB": "\u20BD", "KZT": "\u20B8", "USD": "$", "EUR": "\u20AC"}
 
 # ============================ HTTP ============================
 
@@ -79,7 +96,6 @@ def http_get(url: str, timeout: int = 25) -> bytes:
 # ============================ RSS / Atom ============================
 
 def _local(tag: str) -> str:
-    """Имя тега без пространства имён — работает и для RSS, и для Atom."""
     return tag.rsplit("}", 1)[-1].lower()
 
 def _child(el, name: str):
@@ -145,6 +161,69 @@ def fetch_feed(url: str):
         print(f"[warn] лента недоступна: {url} — {e}")
         return []
 
+# ============================ Скидки Steam ============================
+
+def fmt_price(cents: int, currency: str) -> str:
+    sym = CURRENCY_SYMBOL.get(currency, currency)
+    return f"{cents / 100:g} {sym}"
+
+def fetch_steam_deals(regions, min_discount: int, limit: int):
+    """Скидки Steam по нескольким регионам. Возвращает список постов:
+    для каждой игры — один пост с ценами всех регионов, где она со скидкой
+    от min_discount. Русские названия берутся из региона ru."""
+    url = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
+
+    # appid -> {"title", "link", "discount": {название_региона: "цена → цена (−%)"},
+    #          "pct_max", "id"}
+    games = {}
+    for label, cc, _cur in regions:
+        try:
+            data = json.loads(http_get(url.format(cc)).decode("utf-8", "ignore"))
+        except Exception as e:
+            print(f"[warn] Steam specials ({cc}) недоступны: {e}")
+            continue
+        items = ((data.get("specials") or {}).get("items")) or []
+        for it in items:
+            pct = it.get("discount_percent") or 0
+            if not it.get("discounted") or pct < min_discount:
+                continue
+            orig = it.get("original_price") or 0
+            final = it.get("final_price") or 0
+            if final <= 0:
+                continue  # бесплатные — к раздачам из LootScraper
+            appid = it.get("id")
+            g = games.setdefault(appid, {
+                "title": it.get("name", ""),
+                "discount": {},
+                "pct_max": 0,
+            })
+            if g["title"] and it.get("name"):
+                g["title"] = it["name"]  # последний регион — cc=ru идёт последним? нет:
+            g["discount"][label] = (
+                f"{fmt_price(orig, it.get('currency', _cur))} → "
+                f"{fmt_price(final, it.get('currency', _cur))} (−{pct}%)"
+            )
+            g["pct_max"] = max(g["pct_max"], pct)
+
+    out = []
+    for appid, g in games.items():
+        if not g["discount"]:
+            continue
+        # ссылка: игра (app) или пакет (sub) — определяем по картинке спецпредложения
+        img = ""
+        out.append({
+            "title": g["title"],
+            "link": f"https://store.steampowered.com/app/{appid}/",
+            "discount": g["discount"],
+            "key": f"steam:{appid}:{g['pct_max']}",
+            "pct": g["pct_max"],
+        })
+    out.sort(key=lambda d: d["pct"], reverse=True)
+    out = out[:limit]
+    if out:
+        print(f"[ok] Steam скидок к публикации: {len(out)}")
+    return out
+
 # ============================ VK API ============================
 
 def vk_api(method: str, token: str, **params):
@@ -167,7 +246,7 @@ _ID_RE = re.compile(r"^-?\d+_\d+$")
 def parse_attached_link(token: str, url: str) -> dict:
     """С конца сентября 2025 ВК требует прогонять ссылку через
     wall.parseAttachedLink перед wall.post. Метод достаёт со страницы
-    заголовок и картинку для сниппета. Возвращает {'photo_id': ..., 'title': ...}."""
+    заголовок и картинку для сниппета."""
     out = {}
     try:
         resp = vk_api("wall.parseAttachedLink", token, links=json.dumps([url]))
@@ -212,6 +291,15 @@ def build_post(rubric: str, item: dict) -> str:
     parts.append(item["link"])
     parts.append("")
     parts.append("#\u0440\u0430\u0437\u0434\u0430\u0447\u0430 #\u0445\u0430\u043b\u044f\u0432\u0430")
+    return "\n".join(parts)
+
+def build_deal_post(rubric: str, deal: dict) -> str:
+    e = EMOJI.get(rubric, "\U0001F525")
+    parts = [f'{e} СКИДКА | {rubric}', "", f"\u25B8 {deal['title']}", ""]
+    for label, price_str in deal["discount"].items():
+        parts.append(f"• {label}: {price_str}")
+    parts += ["", deal["link"], "",
+              "#\u0441\u043a\u0438\u0434\u043a\u0430 #\u0438\u0433\u0440\u044b"]
     return "\n".join(parts)
 
 def vk_post(token: str, group_id: str, message: str, link: str = "",
@@ -273,8 +361,16 @@ def main():
         sys.exit(1)
 
     seen = load_seen()
+    queue = []  # (rubric, kind, obj)
+
+    # --- Скидки Steam в приоритете ---
+    for d in fetch_steam_deals(STEAM_REGIONS, STEAM_MIN_DISCOUNT, STEAM_MAX_PER_RUN):
+        if d["key"] not in seen:
+            queue.append(("Скидки Steam", "deal", d))
+
+    # --- Раздачи из лент ---
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
-    candidates = []
+    giveaways = []
     for rubric, url in FEEDS:
         for it in fetch_feed(url):
             key = item_key(it)
@@ -291,28 +387,37 @@ def main():
             need = RUBRIC_FILTERS.get(rubric)
             if need and not any(w in it["title"].lower() for w in need):
                 continue
-            candidates.append((rubric, it))
-    # свежие — первыми
-    candidates.sort(key=lambda x: x[1].get("published") or datetime(1970, 1, 1, tzinfo=timezone.utc),
-                    reverse=True)
+            giveaways.append((rubric, it))
+    giveaways.sort(key=lambda x: x[1].get("published") or datetime(1970, 1, 1, tzinfo=timezone.utc),
+                   reverse=True)
+    for rubric, it in giveaways[:MAX_POSTS_PER_RUN]:
+        queue.append((rubric, "giveaway", it))
 
-    if not candidates:
-        print("[ok] новых раздач нет")
+    if not queue:
+        print("[ok] новых раздач и скидок нет")
         return
 
-    for rubric, it in candidates[:MAX_POSTS_PER_RUN]:
-        text = build_post(rubric, it)
-        link = it.get("link", "")
+    # Скидки Steam — первыми
+    queue.sort(key=lambda x: 0 if x[0] == "Скидки Steam" else 1)
+
+    for rubric, kind, obj in queue[:MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN]:
+        if kind == "deal":
+            text = build_deal_post(rubric, obj)
+            key = obj["key"]
+        else:
+            text = build_post(rubric, obj)
+            key = item_key(obj)
+        link = obj.get("link", "")
         if dry_run:
             print("=" * 60)
-            print(f"[RUBRIC] {rubric}")
+            print(f"[RUBRIC] {rubric} ({kind})")
             print(text)
             print(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
             continue
         try:
             pid = publish(token, group_id, text, link)
-            print(f"[ok] пост #{pid} опубликован: {it['title'][:60]}")
-            seen.add(item_key(it))
+            print(f"[ok] пост #{pid} опубликован: {obj.get('title', '')[:60]}")
+            seen.add(key)
             save_seen(seen)
         except Exception as e:
             print(f"[err] пост не опубликован: {e}")
