@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v4.3 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v4.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Prime Gaming, Humble,
 Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
@@ -9,6 +9,10 @@ Epic Mobile, App Store, Google Play) + русскоязычная лента VGT
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск раз в день
 по расписанию (см. cron в vk_giveaways.yml).
+
+Если переменные VK_TOKEN / VK_GROUP_ID не заданы (локальный запуск),
+бот автоматически переходит в режим dry-run: только печать постов в консоль,
+без публикации.
 
 Ссылка передаётся в wall.post через attachments; если ВК не дал сниппет —
 страховочный пост текстом со ссылкой.
@@ -51,7 +55,7 @@ SEEN_FILE = "seen.json"
 
 # --- Скидки Steam ---
 # Регионы: (название в посте, cc-код Steam, валюта)
-# cc-код — стандартный country code: ru, kz, us; при желании легко добавить de, tr и т.д.
+# Хотите добавить регион — допишите строку, например ("Германия", "de", "EUR")
 STEAM_REGIONS = [
     ("Россия", "ru", "RUB"),
     ("Казахстан", "kz", "KZT"),
@@ -170,13 +174,12 @@ def fmt_price(cents: int, currency: str) -> str:
 def fetch_steam_deals(regions, min_discount: int, limit: int):
     """Скидки Steam по нескольким регионам. Возвращает список постов:
     для каждой игры — один пост с ценами всех регионов, где она со скидкой
-    от min_discount. Русские названия берутся из региона ru."""
+    от min_discount."""
     url = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
 
-    # appid -> {"title", "link", "discount": {название_региона: "цена → цена (−%)"},
-    #          "pct_max", "id"}
+    # appid -> {"title", "discount": {регион: "цена → цена (−%)"}, "pct_max"}
     games = {}
-    for label, cc, _cur in regions:
+    for label, cc, cur in regions:
         try:
             data = json.loads(http_get(url.format(cc)).decode("utf-8", "ignore"))
         except Exception as e:
@@ -197,11 +200,9 @@ def fetch_steam_deals(regions, min_discount: int, limit: int):
                 "discount": {},
                 "pct_max": 0,
             })
-            if g["title"] and it.get("name"):
-                g["title"] = it["name"]  # последний регион — cc=ru идёт последним? нет:
             g["discount"][label] = (
-                f"{fmt_price(orig, it.get('currency', _cur))} → "
-                f"{fmt_price(final, it.get('currency', _cur))} (−{pct}%)"
+                f"{fmt_price(orig, it.get('currency', cur))} → "
+                f"{fmt_price(final, it.get('currency', cur))} (−{pct}%)"
             )
             g["pct_max"] = max(g["pct_max"], pct)
 
@@ -209,8 +210,6 @@ def fetch_steam_deals(regions, min_discount: int, limit: int):
     for appid, g in games.items():
         if not g["discount"]:
             continue
-        # ссылка: игра (app) или пакет (sub) — определяем по картинке спецпредложения
-        img = ""
         out.append({
             "title": g["title"],
             "link": f"https://store.steampowered.com/app/{appid}/",
@@ -244,9 +243,8 @@ def vk_api(method: str, token: str, **params):
 _ID_RE = re.compile(r"^-?\d+_\d+$")
 
 def parse_attached_link(token: str, url: str) -> dict:
-    """С конца сентября 2025 ВК требует прогонять ссылку через
-    wall.parseAttachedLink перед wall.post. Метод достаёт со страницы
-    заголовок и картинку для сниппета."""
+    """ВК требует прогонять ссылку через wall.parseAttachedLink перед wall.post.
+    Метод достаёт со страницы заголовок и картинку для сниппета."""
     out = {}
     try:
         resp = vk_api("wall.parseAttachedLink", token, links=json.dumps([url]))
@@ -356,9 +354,13 @@ def main():
     dry_run = "--dry-run" in sys.argv
     token = os.environ.get("VK_TOKEN", "")
     group_id = os.environ.get("VK_GROUP_ID", "")
-    if not dry_run and (not token or not group_id):
-        print("[err] нужны переменные окружения VK_TOKEN и VK_GROUP_ID")
-        sys.exit(1)
+
+    # Нет токенов — значит запустили локально: включаем dry-run автоматически
+    if not token or not group_id:
+        if not dry_run:
+            print("[warn] VK_TOKEN/VK_GROUP_ID не заданы — включаю dry-run "
+                  "(посты только в консоль, публикация не выполняется)")
+        dry_run = True
 
     seen = load_seen()
     queue = []  # (rubric, kind, obj)
