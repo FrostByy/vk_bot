@@ -30,6 +30,10 @@ jobs:
         run: |
           git config user.name "giveaways-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add seen.json
-          git diff --cached --quiet || git commit -m "update seen [skip ci]"
-          git push
+          if [ -f seen.json ]; then
+            git add seen.json
+            git diff --cached --quiet || git commit -m "update seen [skip ci]"
+            git push
+          else
+            echo "seen.json not created - nothing to commit"
+          fi
