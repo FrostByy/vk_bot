@@ -28,17 +28,8 @@ from datetime import datetime, timezone, timedelta
 # ============================ НАСТРОЙКИ ============================
 
 FEEDS = [
-    # (название рубрики, URL RSS-ленты)
-    ("Epic Games Store",  "https://feed.phenx.de/lootscraper_epic_game.xml"),
-    ("Epic Mobile (Android)", "https://feed.phenx.de/lootscraper_epic_android.xml"),
-    ("Epic Mobile (iOS)",     "https://feed.phenx.de/lootscraper_epic_ios.xml"),
-    ("GOG",               "https://feed.phenx.de/lootscraper_gog_game.xml"),
-    ("Steam",             "https://feed.phenx.de/lootscraper_steam_game.xml"),
-    ("Amazon Prime Gaming", "https://feed.phenx.de/lootscraper_amazon_game.xml"),
-    ("Humble",            "https://feed.phenx.de/lootscraper_humble_game.xml"),
-    ("App Store",         "https://feed.phenx.de/lootscraper_apple_app.xml"),
-    ("Google Play",       "https://feed.phenx.de/lootscraper_google_app.xml"),
-    ("Халява (RU)",       "https://vgtimes.ru/free/rss"),
+    ("LootScraper", "https://feed.eikowagenknecht.com/lootscraper.xml"),
+    ("Халява (RU)", "https://vgtimes.ru/free/rss"),
 ]
 # Если какая-то лента отдаёт 404 — возьмите точную ссылку со страницы
 # https://feed.eikowagenknecht.com/ и замените её в списке выше.
