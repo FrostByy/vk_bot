@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v3 — публикует бесплатные игры (раздачи) в сообщество ВК.
+VK Giveaways Bot v3.1 — публикует бесплатные игры (раздачи) в сообщество ВК.
 Источники: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Amazon Prime, Humble,
 Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
 
-Новое в v3: к постам прикрепляется картинка. Загрузка фото выполняется
-пользовательским токеном (VK_TOKEN_USER) — токен сообщества загрузку фото
-не допускает (ошибка 27 в VK API). Если VK_TOKEN_USER не задан, бот
-публикует посты текстом со ссылкой, как раньше.
+Новое в v3.1: ссылка на раздачу передаётся в wall.post через attachments —
+ВК сам рисует превью-карточку с картинкой со страницы раздачи. Загрузка фото
+и пользовательский токен VK_TOKEN_USER больше не нужны.
 
 Запуск: python vk_giveaways_bot.py [--dry-run]
 На GitHub Actions запускается по расписанию (см. vk_giveaways.yml).
@@ -16,8 +15,6 @@ Epic Mobile, App Store, Google Play) + русскоязычная лента VGT
 Переменные окружения:
   VK_TOKEN       — ключ доступа сообщества (используется для wall.post)
   VK_GROUP_ID    — числовой ID сообщества (например, 123456789)
-  VK_TOKEN_USER  — (необязательно) пользовательский токен Standalone-приложения
-                   с правами photos, wall, offline — нужен только для картинок
 """
 
 import os
@@ -98,7 +95,7 @@ def _text(el, name: str) -> str:
 
 def parse_feed(xml_bytes: bytes):
     """Читает RSS 2.0 (item) и Atom (entry). Возвращает список словарей:
-    title, link, summary, published, image."""
+    title, link, summary, published."""
     root = ET.fromstring(xml_bytes)
     entries = [el for el in root.iter() if _local(el.tag) in ("item", "entry")]
     items = []
@@ -129,20 +126,6 @@ def parse_feed(xml_bytes: bytes):
                 except Exception:
                     pass
 
-        image = None
-        for c in e.iter():
-            name = _local(c.tag)
-            if name in ("enclosure", "content") and c.get("url"):
-                image = c.get("url")
-                break
-            if name == "link" and c.get("rel") == "enclosure" and c.get("href"):
-                image = c.get("href")
-                break
-        if not image:
-            m = re.search(r'<img[^>]+src=["\']([^"\']+)', desc or "", re.I)
-            if m:
-                image = m.group(1)
-
         summary = html.unescape(re.sub(r"<[^>]+>", " ", desc or "")).strip()
         summary = re.sub(r"\s+", " ", summary)[:400]
 
@@ -151,7 +134,6 @@ def parse_feed(xml_bytes: bytes):
             "link": link,
             "summary": summary,
             "published": published,
-            "image": image,
         })
     return items
 
@@ -164,28 +146,7 @@ def fetch_feed(url: str):
         print(f"[warn] лента недоступна: {url} — {e}")
         return []
 
-# ============================ Картинки ============================
-
-OG_RE = re.compile(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', re.I)
-
-def fetch_og_image(page_url: str):
-    """Достаёт картинку-обложку из HTML-страницы раздачи."""
-    try:
-        text = http_get(page_url).decode("utf-8", "ignore")
-        m = OG_RE.search(text)
-        if m:
-            return m.group(1)
-    except Exception as e:
-        print(f"[warn] og:image недоступен: {e}")
-    return None
-
-def _is_vk_image(data: bytes) -> bool:
-    """ВК принимает JPEG, PNG и GIF. WebP и прочее отбраковываем сразу."""
-    if len(data) > 20 * 1024 * 1024 or len(data) < 1024:
-        return False
-    return (data[:3] == b"\xff\xd8\xff"
-            or data[:8] == b"\x89PNG\r\n\x1a\n"
-            or data[:6] in (b"GIF87a", b"GIF89a"))
+# ============================ VK API ============================
 
 def vk_api(method: str, token: str, **params):
     """Вызов метода VK API. Возвращает поле response или бросает исключение."""
@@ -202,44 +163,6 @@ def vk_api(method: str, token: str, **params):
         raise RuntimeError(resp["error"].get("error_msg", str(resp["error"])))
     return resp["response"]
 
-def upload_photo_to_vk(user_token: str, group_id: str, image_url: str):
-    """Скачивает картинку и загружает её на стену сообщества.
-
-    Требует пользовательский токен (права photos): ключ сообщества загрузку
-    фото не проходит — ошибка 27 VK API. Возвращает 'photo_OWNER_ID'."""
-    try:
-        data = http_get(image_url, timeout=40)
-    except Exception as e:
-        print(f"[warn] картинка не скачалась: {e}")
-        return None
-    if not _is_vk_image(data):
-        print("[warn] картинка не в формате JPEG/PNG/GIF — пропускаю")
-        return None
-    try:
-        server_url = vk_api("photos.getWallUploadServer", user_token, group_id=int(group_id))["upload_url"]
-        boundary = "----vkbotboundary"
-        name = "cover.jpg" if data[:3] == b"\xff\xd8\xff" else (
-            "cover.png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "cover.gif")
-        body = (f"--{boundary}\r\nContent-Disposition: form-data; "
-                f'name="photo"; filename="{name}"\r\n'
-                f"Content-Type: application/octet-stream\r\n\r\n").encode() + data + \
-               f"\r\n--{boundary}--\r\n".encode()
-        req = urllib.request.Request(
-            server_url, data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
-                     "User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            saved = json.loads(r.read())
-        ph = vk_api("photos.saveWallPhoto", user_token,
-                    group_id=int(group_id),
-                    server=saved["server"], photo=saved["photo"], hash=saved["hash"])[0]
-        result = f'photo{ph["owner_id"]}_{ph["id"]}'
-        print("[ok] картинка загружена в ВК")
-        return result
-    except Exception as e:
-        print(f"[warn] загрузка фото в ВК не удалась: {e}")
-        return None
-
 # ============================ Пост ============================
 
 def build_post(rubric: str, item: dict) -> str:
@@ -252,14 +175,16 @@ def build_post(rubric: str, item: dict) -> str:
     parts.append("#\u0440\u0430\u0437\u0434\u0430\u0447\u0430 #\u0445\u0430\u043b\u044f\u0432\u0430")
     return "\n".join(parts)
 
-def vk_post(token: str, group_id: str, message: str, attachment):
+def vk_post(token: str, group_id: str, message: str, link: str = ""):
+    """Публикует пост. Ссылка передаётся в attachments — тогда ВК сам
+    соберёт превью-карточку с заголовком и обложкой со страницы раздачи."""
     params = {
         "owner_id": -int(group_id),
         "from_group": 1,
         "message": message,
     }
-    if attachment:
-        params["attachments"] = attachment
+    if link:
+        params["attachments"] = link
     resp = vk_api("wall.post", token, **params)
     return resp["post_id"]
 
@@ -287,15 +212,11 @@ def main():
     dry_run = "--dry-run" in sys.argv
     token = os.environ.get("VK_TOKEN", "")
     group_id = os.environ.get("VK_GROUP_ID", "")
-    user_token = os.environ.get("VK_TOKEN_USER", "")
     if not dry_run and (not token or not group_id):
         print("[err] нужны переменные окружения VK_TOKEN и VK_GROUP_ID")
         sys.exit(1)
 
-    if user_token:
-        print("[ok] VK_TOKEN_USER задан — посты пойдут с картинками")
-    else:
-        print("[warn] VK_TOKEN_USER не задан — публикуем без картинок")
+    print("[ok] превью-карточка: ссылка на раздачу уйдёт в attachments")
 
     seen = load_seen()
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
@@ -327,26 +248,15 @@ def main():
 
     for rubric, it in candidates[:MAX_POSTS_PER_RUN]:
         text = build_post(rubric, it)
+        link = it.get("link", "")
         if dry_run:
-            img = it.get("image") or ""
             print("=" * 60)
             print(f"[RUBRIC] {rubric}")
             print(text)
-            print(f"[IMG] {img if img else '(не найдена — попробуем og:image)'}")
+            print(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
             continue
-        attachment = None
-        if user_token:
-            img_url = it.get("image")
-            if img_url:
-                attachment = upload_photo_to_vk(user_token, group_id, img_url)
-            if not attachment and it.get("link"):
-                og = fetch_og_image(it["link"])
-                if og:
-                    attachment = upload_photo_to_vk(user_token, group_id, og)
-            if not attachment:
-                print("[warn] картинка не найдена, публикуем без неё")
         try:
-            pid = vk_post(token, group_id, text, attachment)
+            pid = vk_post(token, group_id, text, link)
             print(f"[ok] пост #{pid} опубликован: {it['title'][:60]}")
             seen.add(item_key(it))
             save_seen(seen)
