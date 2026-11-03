@@ -34,6 +34,7 @@ jobs:
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
+          VK_USER_TOKEN: ${{ secrets.VK_USER_TOKEN }}
         run: python vk_giveaways_bot.py
 
       # Бот обновляет seen.json — коммитим его обратно, чтобы
