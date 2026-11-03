@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v4.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v4.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Prime Gaming, Humble,
 Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
 Скидки: Steam в трёх регионах (Россия, Казахстан, США) — в посте сравнение цен.
+Картинки: обложка игры прикрепляется к посту (Steam — по appid, раздачи —
+og:image со страницы раздачи).
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск раз в день
 по расписанию (см. cron в vk_giveaways.yml).
@@ -13,9 +15,6 @@ Epic Mobile, App Store, Google Play) + русскоязычная лента VGT
 Если переменные VK_TOKEN / VK_GROUP_ID не заданы (локальный запуск),
 бот автоматически переходит в режим dry-run: только печать постов в консоль,
 без публикации.
-
-Ссылка передаётся в wall.post через attachments; если ВК не дал сниппет —
-страховочный пост текстом со ссылкой.
 
 Запуск: python vk_giveaways_bot.py [--dry-run]
 
@@ -61,7 +60,7 @@ STEAM_REGIONS = [
     ("Казахстан", "kz", "KZT"),
     ("США", "us", "USD"),
 ]
-STEAM_MIN_DISCOUNT = 60    # минимальная скидка, % (60 = от -60%)
+STEAM_MIN_DISCOUNT = 70    # минимальная скидка, % (поставьте 75 — если хотите строже)
 STEAM_MAX_PER_RUN = 2      # максимум скидок Steam за один запуск
 
 # Слова в заголовке/описании, при которых пост пропускается (lowercase)
@@ -171,6 +170,10 @@ def fmt_price(cents: int, currency: str) -> str:
     sym = CURRENCY_SYMBOL.get(currency, currency)
     return f"{cents / 100:g} {sym}"
 
+def steam_header_url(appid) -> str:
+    """Обложка игры Steam в хорошем разрешении."""
+    return f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/capsule_616x353.jpg"
+
 def fetch_steam_deals(regions, min_discount: int, limit: int):
     """Скидки Steam по нескольким регионам. Возвращает список постов:
     для каждой игры — один пост с ценами всех регионов, где она со скидкой
@@ -213,6 +216,7 @@ def fetch_steam_deals(regions, min_discount: int, limit: int):
         out.append({
             "title": g["title"],
             "link": f"https://store.steampowered.com/app/{appid}/",
+            "image_url": steam_header_url(appid),
             "discount": g["discount"],
             "key": f"steam:{appid}:{g['pct_max']}",
             "pct": g["pct_max"],
@@ -222,6 +226,55 @@ def fetch_steam_deals(regions, min_discount: int, limit: int):
     if out:
         print(f"[ok] Steam скидок к публикации: {len(out)}")
     return out
+
+# ============================ Картинки ============================
+
+OG_IMAGE_RE = re.compile(
+    r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']', re.I)
+OG_IMAGE_RE2 = re.compile(
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', re.I)
+
+def fetch_page_image(page_url: str) -> str:
+    """Достаёт обложку (og:image) со страницы раздачи."""
+    try:
+        page = http_get(page_url, timeout=20).decode("utf-8", "ignore")
+        m = OG_IMAGE_RE.search(page) or OG_IMAGE_RE2.search(page)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+def build_multipart(field: str, filename: str, data: bytes):
+    """Готовит multipart-тело и boundary для загрузки файла в ВК."""
+    boundary = "vkbot" + str(time.time_ns())
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+        f"Content-Type: image/jpeg\r\n\r\n"
+    ).encode("utf-8") + data + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return body, boundary
+
+def upload_photo(token: str, group_id: str, image: bytes) -> str:
+    """Загружает картинку на стену сообщества.
+    Возвращает 'photo{owner}_{id}' для attachments или '' при неудаче."""
+    try:
+        resp = vk_api("photos.getWallUploadServer", token, group_id=int(group_id))
+        body, boundary = build_multipart("photo", "cover.jpg", image)
+        req = urllib.request.Request(resp["upload_url"], data=body, headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": UA,
+        })
+        with urllib.request.urlopen(req, timeout=60) as r:
+            up = json.loads(r.read())
+        saved = vk_api("photos.saveWallPhoto", token, group_id=int(group_id),
+                       server=up["server"], photo=up["photo"], hash=up["hash"])
+        if saved:
+            p = saved[0]
+            att = f"photo{p['owner_id']}_{p['id']}"
+            print(f"[ok] картинка загружена: {att}")
+            return att
+    except Exception as e:
+        print(f"[warn] загрузка картинки не удалась: {e}")
+    return ""
 
 # ============================ VK API ============================
 
@@ -239,45 +292,6 @@ def vk_api(method: str, token: str, **params):
     if "error" in resp:
         raise RuntimeError(resp["error"].get("error_msg", str(resp["error"])))
     return resp["response"]
-
-_ID_RE = re.compile(r"^-?\d+_\d+$")
-
-def parse_attached_link(token: str, url: str) -> dict:
-    """ВК требует прогонять ссылку через wall.parseAttachedLink перед wall.post.
-    Метод достаёт со страницы заголовок и картинку для сниппета."""
-    out = {}
-    try:
-        resp = vk_api("wall.parseAttachedLink", token, links=json.dumps([url]))
-        data = (resp or {}).get("data") or []
-        if not data:
-            return out
-        el = data[0]
-
-        def walk(x):
-            if isinstance(x, dict):
-                for k, v in x.items():
-                    if k in ("photo", "photo_id") and isinstance(v, str) and _ID_RE.match(v):
-                        out.setdefault("photo_id", v)
-                    if k == "photo" and isinstance(v, dict):
-                        oid = v.get("owner_id") or v.get("id")
-                        pid = v.get("id")
-                        if oid is not None and pid is not None:
-                            out.setdefault("photo_id", f"{oid}_{pid}")
-                    if k == "title" and isinstance(v, str) and v.strip():
-                        out.setdefault("title", v.strip())
-                    walk(v)
-            elif isinstance(x, list):
-                for i in x:
-                    walk(i)
-
-        walk(el)
-        if out.get("photo_id"):
-            print(f"[ok] parseAttachedLink: сниппет с картинкой {out['photo_id']}")
-        else:
-            print("[warn] parseAttachedLink: картинки на странице не нашёл")
-    except Exception as e:
-        print(f"[warn] parseAttachedLink не сработал: {e}")
-    return out
 
 # ============================ Пост ============================
 
@@ -300,29 +314,29 @@ def build_deal_post(rubric: str, deal: dict) -> str:
               "#\u0441\u043a\u0438\u0434\u043a\u0430 #\u0438\u0433\u0440\u044b"]
     return "\n".join(parts)
 
-def vk_post(token: str, group_id: str, message: str, link: str = "",
-            link_photo_id: str = "", link_title: str = ""):
+def vk_post(token: str, group_id: str, message: str, attachments: str = ""):
     params = {
         "owner_id": -int(group_id),
         "from_group": 1,
         "message": message,
     }
-    if link:
-        params["attachments"] = link
-    if link_photo_id:
-        params["link_photo_id"] = link_photo_id
-    if link_title:
-        params["link_title"] = link_title[:100]
+    if attachments:
+        params["attachments"] = attachments
     resp = vk_api("wall.post", token, **params)
     return resp["post_id"]
 
-def publish(token: str, group_id: str, text: str, link: str):
-    """Публикует пост со сниппетом; если ВК отказал — повторяет без вложения."""
-    if link:
-        parsed = parse_attached_link(token, link)
+def publish(token: str, group_id: str, text: str, link: str = "",
+            photo_att: str = ""):
+    """Публикует пост: сначала пробуем с картинкой, потом со ссылкой,
+    в крайнем случае — просто текст."""
+    if photo_att:
         try:
-            return vk_post(token, group_id, text, link,
-                           parsed.get("photo_id", ""), parsed.get("title", ""))
+            return vk_post(token, group_id, text, photo_att)
+        except Exception as e:
+            print(f"[warn] пост с картинкой не удался: {e} — публикую без неё")
+    if link:
+        try:
+            return vk_post(token, group_id, text, link)
         except Exception as e:
             if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
                 print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
@@ -410,14 +424,31 @@ def main():
             text = build_post(rubric, obj)
             key = item_key(obj)
         link = obj.get("link", "")
+
+        # --- картинка для поста ---
+        img_url = obj.get("image_url", "")
+        if not img_url and link:
+            img_url = fetch_page_image(link)
+        img_bytes = b""
+        if img_url:
+            try:
+                img_bytes = http_get(img_url)
+                if len(img_bytes) < 2000:  # не фото, а страница ошибки
+                    img_bytes = b""
+            except Exception:
+                img_bytes = b""
+
         if dry_run:
             print("=" * 60)
             print(f"[RUBRIC] {rubric} ({kind})")
             print(text)
             print(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
+            print(f"[IMAGE] {img_url if img_bytes else '(картинку найти не удалось)'}")
             continue
+
+        photo_att = upload_photo(token, group_id, img_bytes) if img_bytes else ""
         try:
-            pid = publish(token, group_id, text, link)
+            pid = publish(token, group_id, text, link, photo_att)
             print(f"[ok] пост #{pid} опубликован: {obj.get('title', '')[:60]}")
             seen.add(key)
             save_seen(seen)
