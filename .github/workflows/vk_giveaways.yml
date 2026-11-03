@@ -1,10 +1,14 @@
 name: VK giveaways bot
 
+# Запуск по расписанию (раз в день) + кнопка "Run workflow" в Actions.
+# cron — время в UTC. 09:00 UTC = 12:00 по Москве.
+# Хотите другое время публикации — поменяйте часы в cron.
 on:
   schedule:
-    - cron: "*/30 * * * *"   # каждые 30 минут (UTC)
-  workflow_dispatch:          # кнопка "Run workflow" вручную
+    - cron: '0 9 * * *'
+  workflow_dispatch:
 
+# Разрешаем workflow коммитить seen.json обратно в репозиторий
 permissions:
   contents: write
 
@@ -18,7 +22,13 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: '3.12'
+
+      # Зависимости бота: pillow нужен для конвертации WebP в JPEG
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pillow
 
       - name: Run bot
         env:
@@ -26,14 +36,13 @@ jobs:
           VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
         run: python vk_giveaways_bot.py
 
+      # Бот обновляет seen.json — коммитим его обратно, чтобы
+      # следующий запуск не опубликовал то же самое повторно.
+      # [skip ci] — чтобы этот коммит не запускал workflow по кругу.
       - name: Commit seen.json
         run: |
           git config user.name "giveaways-bot"
-          git config user.email "bot@users.noreply.github.com"
-          if [ -f seen.json ]; then
-            git add seen.json
-            git diff --cached --quiet || git commit -m "update seen [skip ci]"
-            git push
-          else
-            echo "seen.json not created - nothing to commit"
-          fi
+          git config user.email "actions@github.com"
+          git add seen.json
+          git diff --cached --quiet || git commit -m "update seen [skip ci]"
+          git push
