@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.3 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
-Steam) + русскоязычная лента VGTimes. У каждой ленты свой тайм-аут.
+Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из блога
+PlayStation. У каждой ленты свой тайм-аут.
 Лента Amazon Prime Gaming проверяется раз в неделю (в воскресенье) — раздачи
 там обновляются ежемесячно, а файл тяжёлый: ежедневные проверки не оправданы.
 Скидки: Steam в трёх регионах (Россия, Казахстан, США) — в посте сравнение цен.
@@ -28,6 +29,7 @@ seen.json при повреждении самовосстанавливаетс
 Переменные окружения:
   VK_TOKEN       — ключ доступа сообщества (используется для wall.post)
   VK_GROUP_ID    — числовой ID сообщества (например, 123456789)
+  VK_USER_TOKEN  — пользовательский токен (загрузка картинок)
 """
 
 import os
@@ -63,6 +65,7 @@ FEEDS = [
     ("Humble", "https://feed.eikowagenknecht.com/lootscraper_humble_game.xml", 40),
     ("Steam", "https://feed.eikowagenknecht.com/lootscraper_steam_game.xml", 40),
     ("Халява (RU)", "https://vgtimes.ru/rss.xml", 40),
+    ("PS Plus", "https://blog.playstation.com/feed/", 40),
 ]
 
 # Amazon Prime Gaming проверяем раз в неделю: раздачи там обновляются
@@ -98,6 +101,7 @@ BLOCK_WORDS = list()
 # есть одно из этих слов.
 RUBRIC_FILTERS = {
     "Халява (RU)": ["халява", "бесплатн", "раздач"],
+    "PS Plus": ["playstation plus monthly games"],
 }
 
 EMOJI = {
@@ -112,6 +116,7 @@ EMOJI = {
     "Google Play": "\U0001F4F1",
     "LootScraper": "\U0001F381",
     "Халява (RU)": "\U0001F381",
+    "PS Plus": "\U0001F3AE",
     "Скидки Steam": "\U0001F525",
 }
 
@@ -515,6 +520,9 @@ def vk_api(method: str, token: str, **params):
 def build_post(rubric: str, item: dict) -> str:
     e = EMOJI.get(rubric, "\U0001F381")
     parts = [f'{e} РАЗДАЧА | {rubric}', "", f"\u25B8 {item['title']}", ""]
+    if rubric == "PS Plus":
+        parts += ["Игры месяца доступны подписчикам PS Plus "
+                  "(Essential, Extra и Premium).", ""]
     if item["summary"]:
         parts += [item["summary"][:300], ""]
     parts.append(item["link"])
@@ -691,7 +699,7 @@ def main():
             print(f"[IMAGE] {img_url if img_bytes else '(картинку найти не удалось)'}")
             continue
 
-        photo_att = upload_photo(token, group_id, img_bytes) if img_bytes else ""
+        photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
         try:
             pid = publish(token, group_id, text, link, photo_att)
             print(f"[ok] пост #{pid} опубликован: {obj.get('title', '')[:60]}")
