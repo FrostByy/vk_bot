@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Отладка: показывает, что бот видит в ленте PlayStation Blog
-и какие заголовки проходят фильтр PS Plus."""
+(рубрика PS Plus) и какие заголовки проходят фильтр PS Plus."""
 import vk_giveaways_bot as b
 
-items = b.fetch_feed("https://blog.playstation.com/feed/")
+items = b.fetch_feed("https://blog.playstation.com/category/ps-plus/feed/")
 need = b.RUBRIC_FILTERS["PS Plus"]
 print(f"Фильтр: {need}\n")
 for it in items:
