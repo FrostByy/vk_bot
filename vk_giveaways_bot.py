@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v4.6 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v4.8 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Prime Gaming, Humble,
 Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
 Скидки: Steam в трёх регионах (Россия, Казахстан, США) — в посте сравнение цен.
-Картинки: обложка игры прикрепляется к посту (Steam — по appid, раздачи —
-og:image со страницы раздачи).
+Фильтр качества: игры с рейтингом отзывов ниже порога не публикуются
+(JSON-эндпоинт Steam → запасной разбор HTML-страницы игры).
+Картинки: обложка прикрепляется к посту (Steam — по appid, раздачи — og:image
+со страницы раздачи); любые форматы (в т.ч. WebP) конвертируются в JPEG.
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск раз в день
 по расписанию (см. cron в vk_giveaways.yml).
@@ -24,6 +26,7 @@ og:image со страницы раздачи).
 """
 
 import os
+import io
 import re
 import sys
 import json
@@ -40,6 +43,10 @@ from datetime import datetime, timezone, timedelta
 
 VK_API_VERSION = "5.199"
 UA = "Mozilla/5.0 (VK Giveaways Bot)"
+# Steam фильтрует «не-браузерных» клиентов: для запросов к магазину Steam
+# используем реалистичный заголовок Chrome.
+STEAM_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 
 FEEDS = [
     ("LootScraper", "https://feed.eikowagenknecht.com/lootscraper.xml"),
@@ -62,6 +69,9 @@ STEAM_REGIONS = [
 ]
 STEAM_MIN_DISCOUNT = 70    # минимальная скидка, % (поставьте 75 — если хотите строже)
 STEAM_MAX_PER_RUN = 2      # максимум скидок Steam за один запуск
+
+# --- Фильтр качества скидок ---
+STEAM_MIN_RATING = 70      # минимальный % положительных отзывов (0 = без фильтра)
 
 # Слова в заголовке/описании, при которых пост пропускается (lowercase)
 BLOCK_WORDS = []
@@ -91,8 +101,11 @@ CURRENCY_SYMBOL = {"RUB": "\u20BD", "KZT": "\u20B8", "USD": "$", "EUR": "\u20AC"
 
 # ============================ HTTP ============================
 
-def http_get(url: str, timeout: int = 25) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+def http_get(url: str, timeout: int = 25, headers: dict = None) -> bytes:
+    hdrs = {"User-Agent": UA}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
@@ -155,14 +168,18 @@ def parse_feed(xml_bytes: bytes):
         })
     return items
 
-def fetch_feed(url: str):
-    try:
-        items = parse_feed(http_get(url))
-        print(f"[ok] лента: {url} — записей: {len(items)}")
-        return items
-    except Exception as e:
-        print(f"[warn] лента недоступна: {url} — {e}")
-        return []
+def fetch_feed(url: str, attempts: int = 2):
+    """Читает ленту; при сбое повторяет попытку (ленты иногда подвисают)."""
+    for n in range(1, attempts + 1):
+        try:
+            items = parse_feed(http_get(url))
+            print(f"[ok] лента: {url} — записей: {len(items)}")
+            return items
+        except Exception as e:
+            print(f"[warn] лента недоступна (попытка {n}/{attempts}): {url} — {e}")
+            if n < attempts:
+                time.sleep(3)
+    return []
 
 # ============================ Скидки Steam ============================
 
@@ -174,17 +191,76 @@ def steam_header_url(appid) -> str:
     """Обложка игры Steam в хорошем разрешении."""
     return f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/capsule_616x353.jpg"
 
+REVIEW_SUMMARY_RE = re.compile(
+    r'game_review_summary[^>]*>([^<]+)</span>', re.I)
+REVIEW_STATS_RE = re.compile(
+    r'(\d{1,3})%\s*(?:of the|из)\s*([\d,\s\u00a0]+?)\s*(?:user reviews|отзыв)', re.I)
+
+def fetch_steam_rating(appid) -> tuple:
+    """Отзывы игры: (процент положительных, описание, всего отзывов).
+    При ошибке возвращает (None, '', 0) — игра проходит фильтр."""
+    last_err = ""
+    for lang in ("english", "all"):
+        try:
+            # 1) Пробуем JSON-эндпоинт отзывов (с браузерным UA — иначе HTML)
+            url = (f"https://store.steampowered.com/appreviews/{appid}"
+                   f"?json=1&language={lang}&purchase_type=all&num_per_page=0")
+            raw = http_get(url, timeout=15,
+                           headers={"User-Agent": STEAM_UA,
+                                    "Accept": "application/json"}).decode("utf-8", "ignore")
+            try:
+                data = json.loads(raw)
+            except Exception:
+                data = None
+            if data is not None:
+                if data.get("success"):
+                    s = data.get("query_summary") or {}
+                    total = int(s.get("total_reviews") or 0)
+                    pos = int(s.get("total_positive") or 0)
+                    if total > 0:
+                        return (round(pos / total * 100),
+                                s.get("review_score_desc") or "", total)
+                    last_err = "query_summary пуст"
+                    time.sleep(1)
+                    continue
+                last_err = f"success={data.get('success')}"
+                time.sleep(1)
+                continue
+
+            # 2) Пришёл HTML — возможно, это страница игры: читаем рейтинг из неё
+            if "game_review_summary" in raw:
+                ms = REVIEW_SUMMARY_RE.search(raw)
+                mp = REVIEW_STATS_RE.search(raw)
+                if ms and mp:
+                    desc = html.unescape(ms.group(1)).strip()
+                    total = int(re.sub(r"[,\s\u00a0]", "", mp.group(2)) or 0)
+                    pct = int(mp.group(1))
+                    print(f"[info] {appid}: рейтинг взят со страницы магазина "
+                          f"({desc}, {pct}%)")
+                    return pct, desc, total
+
+            # 3) Ничего не вытащили — показываем кусок ответа для диагностики
+            print(f"[debug] {appid} ({lang}): не JSON и без отзывов: {raw[:300]!r}")
+            last_err = "неизвестный HTML-ответ"
+        except Exception as e:
+            last_err = str(e)
+        time.sleep(1)
+    print(f"[warn] отзывы не получены для {appid}: {last_err}")
+    return None, "", 0
+
 def fetch_steam_deals(regions, min_discount: int, limit: int):
     """Скидки Steam по нескольким регионам. Возвращает список постов:
     для каждой игры — один пост с ценами всех регионов, где она со скидкой
-    от min_discount."""
+    от min_discount. Игры с низким рейтингом отсеиваются."""
     url = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
 
     # appid -> {"title", "discount": {регион: "цена → цена (−%)"}, "pct_max"}
     games = {}
     for label, cc, cur in regions:
         try:
-            data = json.loads(http_get(url.format(cc)).decode("utf-8", "ignore"))
+            data = json.loads(http_get(url.format(cc),
+                                       headers={"User-Agent": STEAM_UA})
+                              .decode("utf-8", "ignore"))
         except Exception as e:
             print(f"[warn] Steam specials ({cc}) недоступны: {e}")
             continue
@@ -213,11 +289,21 @@ def fetch_steam_deals(regions, min_discount: int, limit: int):
     for appid, g in games.items():
         if not g["discount"]:
             continue
+
+        # --- фильтр по рейтингу отзывов ---
+        rating_pct, rating_desc, n_reviews = fetch_steam_rating(appid)
+        if rating_pct is not None and rating_pct < STEAM_MIN_RATING:
+            print(f"[skip] {g['title']}: рейтинг {rating_pct}% "
+                  f"({rating_desc}) — ниже порога {STEAM_MIN_RATING}%")
+            continue
+        if rating_pct is None:
+            print(f"[info] {g['title']}: рейтинг не получен — публикую без проверки")
         out.append({
             "title": g["title"],
             "link": f"https://store.steampowered.com/app/{appid}/",
             "image_url": steam_header_url(appid),
             "discount": g["discount"],
+            "rating": (rating_desc, rating_pct, n_reviews),
             "key": f"steam:{appid}:{g['pct_max']}",
             "pct": g["pct_max"],
         })
@@ -246,6 +332,19 @@ def fetch_page_image(page_url: str) -> str:
     except Exception as e:
         print(f"[warn] страница раздачи недоступна: {e}")
     return ""
+
+def to_jpeg(data: bytes) -> bytes:
+    """Конвертирует картинку (например WebP) в JPEG для ВК."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(data)).convert("RGB")
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=90)
+        print(f"[ok] картинка конвертирована в JPEG ({len(buf.getvalue())} байт)")
+        return buf.getvalue()
+    except Exception as e:
+        print(f"[warn] конвертация в JPEG не удалась: {e}")
+        return b""
 
 def build_multipart(field: str, filename: str, data: bytes):
     """Готовит multipart-тело и boundary для загрузки файла в ВК."""
@@ -314,6 +413,13 @@ def build_deal_post(rubric: str, deal: dict) -> str:
     parts = [f'{e} СКИДКА | {rubric}', "", f"\u25B8 {deal['title']}", ""]
     for label, price_str in deal["discount"].items():
         parts.append(f"• {label}: {price_str}")
+    rating = deal.get("rating")
+    if rating:
+        desc, pct, _n = rating
+        if desc and pct is not None:
+            parts.append(f"• Отзывы: {desc} ({pct}%)")
+        elif desc:
+            parts.append(f"• Отзывы: {desc}")
     parts += ["", deal["link"], "",
               "#\u0441\u043a\u0438\u0434\u043a\u0430 #\u0438\u0433\u0440\u044b"]
     return "\n".join(parts)
@@ -437,10 +543,17 @@ def main():
         if img_url:
             try:
                 img_bytes = http_get(img_url)
-                if len(img_bytes) < 2000:  # не фото, а страница ошибки
+                if len(img_bytes) < 2000:
+                    print(f"[warn] картинка подозрительно мала "
+                          f"({len(img_bytes)} байт) — не использую")
                     img_bytes = b""
-            except Exception:
+            except Exception as e:
+                print(f"[warn] картинка не скачалась: {e}")
                 img_bytes = b""
+            if img_bytes:
+                converted = to_jpeg(img_bytes)
+                if converted:
+                    img_bytes = converted
 
         if dry_run:
             print("=" * 60)
