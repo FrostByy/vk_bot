@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v4.8 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v4.9 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Prime Gaming, Humble,
 Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
@@ -10,6 +10,8 @@ Epic Mobile, App Store, Google Play) + русскоязычная лента VGT
 (JSON-эндпоинт Steam → запасной разбор HTML-страницы игры).
 Картинки: обложка прикрепляется к посту (Steam — по appid, раздачи — og:image
 со страницы раздачи); любые форматы (в т.ч. WebP) конвертируются в JPEG.
+Скачивание картинок идёт с браузерным User-Agent и Referer — иначе
+некоторые CDN (например, у VGTimes) отдают 403.
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск раз в день
 по расписанию (см. cron в vk_giveaways.yml).
@@ -191,27 +193,41 @@ def steam_header_url(appid) -> str:
     """Обложка игры Steam в хорошем разрешении."""
     return f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/capsule_616x353.jpg"
 
-REVIEW_SUMMARY_RE = re.compile(
-    r'game_review_summary[^>]*>([^<]+)</span>', re.I)
-REVIEW_STATS_RE = re.compile(
-    r'(\d{1,3})%\s*(?:of the|из)\s*([\d,\s\u00a0]+?)\s*(?:user reviews|отзыв)', re.I)
+# Подсказка рейтинга на странице игры, например:
+# data-tooltip-html="Very Positive<br>92% of the 123,456 user reviews for this game are positive."
+REVIEW_TOOLTIP_RE = re.compile(
+    r'data-tooltip-html="([^"<]+)<br>\s*(\d{1,3})% of the '
+    r'([\d,\s\u00a0\u202f]+?) user reviews', re.I)
+
+def _parse_rating_from_page(page: str):
+    """Ищет блок рейтинга в HTML страницы игры. Возвращает (pct, desc, total) или None."""
+    m = REVIEW_TOOLTIP_RE.search(page)
+    if not m:
+        return None
+    desc = html.unescape(m.group(1)).strip()
+    pct = int(m.group(2))
+    total = int(re.sub(r"[^\d]", "", m.group(3)) or 0)
+    return pct, desc, total
 
 def fetch_steam_rating(appid) -> tuple:
     """Отзывы игры: (процент положительных, описание, всего отзывов).
     При ошибке возвращает (None, '', 0) — игра проходит фильтр."""
+    hdrs = {"User-Agent": STEAM_UA,
+            "Accept": "application/json, text/html;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9"}
     last_err = ""
+
+    # --- 1) JSON-эндпоинт отзывов ---
     for lang in ("english", "all"):
         try:
-            # 1) Пробуем JSON-эндпоинт отзывов (с браузерным UA — иначе HTML)
             url = (f"https://store.steampowered.com/appreviews/{appid}"
                    f"?json=1&language={lang}&purchase_type=all&num_per_page=0")
-            raw = http_get(url, timeout=15,
-                           headers={"User-Agent": STEAM_UA,
-                                    "Accept": "application/json"}).decode("utf-8", "ignore")
+            raw = http_get(url, timeout=15, headers=hdrs).decode("utf-8", "ignore")
+            data = None
             try:
                 data = json.loads(raw)
             except Exception:
-                data = None
+                pass
             if data is not None:
                 if data.get("success"):
                     s = data.get("query_summary") or {}
@@ -221,30 +237,33 @@ def fetch_steam_rating(appid) -> tuple:
                         return (round(pos / total * 100),
                                 s.get("review_score_desc") or "", total)
                     last_err = "query_summary пуст"
-                    time.sleep(1)
-                    continue
-                last_err = f"success={data.get('success')}"
+                else:
+                    last_err = f"success={data.get('success')}"
                 time.sleep(1)
                 continue
-
-            # 2) Пришёл HTML — возможно, это страница игры: читаем рейтинг из неё
-            if "game_review_summary" in raw:
-                ms = REVIEW_SUMMARY_RE.search(raw)
-                mp = REVIEW_STATS_RE.search(raw)
-                if ms and mp:
-                    desc = html.unescape(ms.group(1)).strip()
-                    total = int(re.sub(r"[,\s\u00a0]", "", mp.group(2)) or 0)
-                    pct = int(mp.group(1))
-                    print(f"[info] {appid}: рейтинг взят со страницы магазина "
-                          f"({desc}, {pct}%)")
-                    return pct, desc, total
-
-            # 3) Ничего не вытащили — показываем кусок ответа для диагностики
-            print(f"[debug] {appid} ({lang}): не JSON и без отзывов: {raw[:300]!r}")
-            last_err = "неизвестный HTML-ответ"
+            # Пришёл HTML: если это страница игры (а не заглушка), рейтинг есть в ней
+            r = _parse_rating_from_page(raw)
+            if r:
+                print(f"[info] {appid}: рейтинг взят из HTML-ответа ({r[1]}, {r[0]}%)")
+                return r
         except Exception as e:
             last_err = str(e)
         time.sleep(1)
+
+    # --- 2) Страница игры в магазине: рейтинг всегда есть в подсказке отзывов ---
+    try:
+        page_url = f"https://store.steampowered.com/app/{appid}/?l=english"
+        page = http_get(page_url, timeout=20, headers=hdrs).decode("utf-8", "ignore")
+        r = _parse_rating_from_page(page)
+        if r:
+            print(f"[info] {appid}: рейтинг взят со страницы магазина "
+                  f"({r[1]}, {r[0]}%)")
+            return r
+        print(f"[debug] {appid}: страница магазина без рейтинга: {page[:200]!r}")
+        last_err = "страница без рейтинга"
+    except Exception as e:
+        last_err = str(e)
+
     print(f"[warn] отзывы не получены для {appid}: {last_err}")
     return None, "", 0
 
@@ -323,7 +342,10 @@ OG_IMAGE_RE2 = re.compile(
 def fetch_page_image(page_url: str) -> str:
     """Достаёт обложку (og:image) со страницы раздачи."""
     try:
-        page = http_get(page_url, timeout=20).decode("utf-8", "ignore")
+        page = http_get(page_url, timeout=20,
+                        headers={"User-Agent": STEAM_UA,
+                                 "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8"}
+                        ).decode("utf-8", "ignore")
         m = OG_IMAGE_RE.search(page) or OG_IMAGE_RE2.search(page)
         if m:
             print(f"[ok] og:image найден: {m.group(1)[:90]}")
@@ -542,7 +564,11 @@ def main():
         img_bytes = b""
         if img_url:
             try:
-                img_bytes = http_get(img_url)
+                # CDN-хранилища (VGTimes и другие) отдают 403 без Referer
+                img_bytes = http_get(img_url, headers={
+                    "User-Agent": STEAM_UA,
+                    "Referer": link or "https://www.google.com/",
+                })
                 if len(img_bytes) < 2000:
                     print(f"[warn] картинка подозрительно мала "
                           f"({len(img_bytes)} байт) — не использую")
