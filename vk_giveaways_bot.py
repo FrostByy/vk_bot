@@ -55,7 +55,14 @@ STEAM_COOKIES = ("birthtime=568022401; lastagecheckage=1-January-1988; "
                  "wants_mature_content=1")
 
 FEEDS = [
-    ("LootScraper", "https://feed.eikowagenknecht.com/lootscraper.xml"),
+    ("Epic Games Store", "https://feed.eikowagenknecht.com/lootscraper_epic_game.xml"),
+    ("GOG", "https://feed.eikowagenknecht.com/lootscraper_gog_game.xml"),
+    ("Humble", "https://feed.eikowagenknecht.com/lootscraper_humble_game.xml"),
+    ("Steam", "https://feed.eikowagenknecht.com/lootscraper_steam_game.xml"),
+    ("Amazon Prime Gaming", "https://feed.eikowagenknecht.com/lootscraper_amazonprime_game.xml"),
+    ("Epic Mobile (Android)", "https://feed.eikowagenknecht.com/lootscraper_epic_mobile_game.xml"),
+    ("App Store", "https://feed.eikowagenknecht.com/lootscraper_apple_game.xml"),
+    ("Google Play", "https://feed.eikowagenknecht.com/lootscraper_google_game.xml"),
     ("Халява (RU)", "https://vgtimes.ru/rss.xml"),
 ]
 
