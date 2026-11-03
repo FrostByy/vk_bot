@@ -606,6 +606,7 @@ def main():
     dry_run = "--dry-run" in sys.argv
     token = os.environ.get("VK_TOKEN", "")
     group_id = os.environ.get("VK_GROUP_ID", "")
+    user_token = os.environ.get("VK_USER_TOKEN", "")
 
     # Нет токенов — значит запустили локально: включаем dry-run автоматически
     if not token or not group_id:
