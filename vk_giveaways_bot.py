@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v4.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v4.6 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Prime Gaming, Humble,
 Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
@@ -239,9 +239,13 @@ def fetch_page_image(page_url: str) -> str:
     try:
         page = http_get(page_url, timeout=20).decode("utf-8", "ignore")
         m = OG_IMAGE_RE.search(page) or OG_IMAGE_RE2.search(page)
-        return m.group(1) if m else ""
-    except Exception:
-        return ""
+        if m:
+            print(f"[ok] og:image найден: {m.group(1)[:90]}")
+            return m.group(1)
+        print("[warn] og:image на странице не найден — пост выйдет без картинки")
+    except Exception as e:
+        print(f"[warn] страница раздачи недоступна: {e}")
+    return ""
 
 def build_multipart(field: str, filename: str, data: bytes):
     """Готовит multipart-тело и boundary для загрузки файла в ВК."""
