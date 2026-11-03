@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.1 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
-Раздачи: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Prime Gaming, Humble,
-Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
+Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
+Steam, Amazon Prime) + русскоязычная лента VGTimes. У каждой ленты свой
+тайм-аут — тяжёлые (например, Prime) ждём дольше.
 Скидки: Steam в трёх регионах (Россия, Казахстан, США) — в посте сравнение цен.
 Фильтр качества: игры с рейтингом отзывов ниже порога не публикуются.
 Рейтинг добывается каскадом: Web API Steam → JSON-эндпоинт отзывов →
@@ -54,13 +55,15 @@ STEAM_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 STEAM_COOKIES = ("birthtime=568022401; lastagecheckage=1-January-1988; "
                  "wants_mature_content=1")
 
+# Ленты: (рубрика, адрес, тайм-аут в секундах).
+# Prime-лента тяжёлая — для неё отведено 90 секунд.
 FEEDS = [
-    ("Epic Games Store", "https://feed.eikowagenknecht.com/lootscraper_epic_game.xml"),
-    ("GOG", "https://feed.eikowagenknecht.com/lootscraper_gog_game.xml"),
-    ("Humble", "https://feed.eikowagenknecht.com/lootscraper_humble_game.xml"),
-    ("Steam", "https://feed.eikowagenknecht.com/lootscraper_steam_game.xml"),
-    ("Amazon Prime Gaming", "https://feed.eikowagenknecht.com/lootscraper_amazon_game.xml"),
-    ("Халява (RU)", "https://vgtimes.ru/rss.xml"),
+    ("Epic Games Store", "https://feed.eikowagenknecht.com/lootscraper_epic_game.xml", 40),
+    ("GOG", "https://feed.eikowagenknecht.com/lootscraper_gog_game.xml", 40),
+    ("Humble", "https://feed.eikowagenknecht.com/lootscraper_humble_game.xml", 40),
+    ("Steam", "https://feed.eikowagenknecht.com/lootscraper_steam_game.xml", 40),
+    ("Amazon Prime Gaming", "https://feed.eikowagenknecht.com/lootscraper_amazon_game.xml", 90),
+    ("Халява (RU)", "https://vgtimes.ru/rss.xml", 40),
 ]
 
 MAX_POSTS_PER_RUN = 1      # один пост за запуск — посты идут с шагом в сутки
@@ -97,9 +100,9 @@ EMOJI = {
     "Epic Mobile (Android)": "\U0001F4F1",
     "Epic Mobile (iOS)": "\U0001F4F1",
     "GOG": "\U0001F381",
+    "Humble": "\U0001F381",
     "Steam": "\U0001F381",
     "Amazon Prime Gaming": "\U0001F5C4",
-    "Humble": "\U0001F381",
     "App Store": "\U0001F4F1",
     "Google Play": "\U0001F4F1",
     "LootScraper": "\U0001F381",
@@ -178,12 +181,12 @@ def parse_feed(xml_bytes: bytes):
         })
     return items
 
-def fetch_feed(url: str, attempts: int = 2):
+def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
     """Читает ленту; при сбое повторяет попытку (ленты иногда подвисают).
-    Тайм-аут 40 секунд: LootScraper отвечает медленно, но отвечает."""
+    Тайм-аут задаётся для каждой ленты отдельно в FEEDS."""
     for n in range(1, attempts + 1):
         try:
-            items = parse_feed(http_get(url, timeout=40))
+            items = parse_feed(http_get(url, timeout=timeout))
             print(f"[ok] лента: {url} — записей: {len(items)}")
             return items
         except Exception as e:
@@ -617,8 +620,8 @@ def main():
     # --- Раздачи из лент ---
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
     giveaways = list()
-    for rubric, url in FEEDS:
-        for it in fetch_feed(url):
+    for rubric, url, tmo in FEEDS:
+        for it in fetch_feed(url, timeout=tmo):
             key = item_key(it)
             if not key or key in seen:
                 continue
