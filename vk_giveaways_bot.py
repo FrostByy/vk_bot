@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.3 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
-Steam, Amazon Prime) + русскоязычная лента VGTimes. У каждой ленты свой
-тайм-аут — тяжёлые (например, Prime) ждём дольше.
+Steam) + русскоязычная лента VGTimes. У каждой ленты свой тайм-аут.
+Лента Amazon Prime Gaming проверяется раз в неделю (в воскресенье) — раздачи
+там обновляются ежемесячно, а файл тяжёлый: ежедневные проверки не оправданы.
 Скидки: Steam в трёх регионах (Россия, Казахстан, США) — в посте сравнение цен.
 Фильтр качества: игры с рейтингом отзывов ниже порога не публикуются.
 Рейтинг добывается каскадом: Web API Steam → JSON-эндпоинт отзывов →
@@ -56,7 +57,6 @@ STEAM_COOKIES = ("birthtime=568022401; lastagecheckage=1-January-1988; "
                  "wants_mature_content=1")
 
 # Ленты: (рубрика, адрес, тайм-аут в секундах).
-# Prime-лента тяжёлая — для неё отведено 90 секунд.
 FEEDS = [
     ("Epic Games Store", "https://feed.eikowagenknecht.com/lootscraper_epic_game.xml", 40),
     ("GOG", "https://feed.eikowagenknecht.com/lootscraper_gog_game.xml", 40),
@@ -64,6 +64,12 @@ FEEDS = [
     ("Steam", "https://feed.eikowagenknecht.com/lootscraper_steam_game.xml", 40),
     ("Халява (RU)", "https://vgtimes.ru/rss.xml", 40),
 ]
+
+# Amazon Prime Gaming проверяем раз в неделю: раздачи там обновляются
+# ежемесячно, а лента тяжёлая — нет смысла мучить её каждый день.
+AMAZON_FEED = ("Amazon Prime Gaming",
+               "https://feed.eikowagenknecht.com/lootscraper_amazon_game.xml", 180)
+AMAZON_WEEKDAY = 6  # 0 = понедельник ... 6 = воскресенье
 
 MAX_POSTS_PER_RUN = 1      # один пост за запуск — посты идут с шагом в сутки
 POST_DELAY_SECONDS = 0     # пауза между постами внутри запуска (при 1 посте не нужна)
@@ -619,7 +625,14 @@ def main():
     # --- Раздачи из лент ---
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
     giveaways = list()
-    for rubric, url, tmo in FEEDS:
+
+    # Список лент на сегодня: базовый + Amazon по воскресеньям
+    feeds = list(FEEDS)
+    if datetime.now(timezone.utc).weekday() == AMAZON_WEEKDAY:
+        feeds.append(AMAZON_FEED)
+        print("[info] сегодня воскресенье — проверяю и ленту Amazon (запас 3 мин)")
+
+    for rubric, url, tmo in feeds:
         for it in fetch_feed(url, timeout=tmo):
             key = item_key(it)
             if not key or key in seen:
