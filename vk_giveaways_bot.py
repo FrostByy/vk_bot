@@ -62,7 +62,6 @@ FEEDS = [
     ("GOG", "https://feed.eikowagenknecht.com/lootscraper_gog_game.xml", 40),
     ("Humble", "https://feed.eikowagenknecht.com/lootscraper_humble_game.xml", 40),
     ("Steam", "https://feed.eikowagenknecht.com/lootscraper_steam_game.xml", 40),
-    ("Amazon Prime Gaming", "https://feed.eikowagenknecht.com/lootscraper_amazon_game.xml", 90),
     ("Халява (RU)", "https://vgtimes.ru/rss.xml", 40),
 ]
 
