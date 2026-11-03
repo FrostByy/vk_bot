@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
-Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из блога
-PlayStation. У каждой ленты свой тайм-аут.
+Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
+ленты блога PlayStation. У каждой ленты свой тайм-аут.
 Лента Amazon Prime Gaming проверяется раз в неделю (в воскресенье) — раздачи
 там обновляются ежемесячно, а файл тяжёлый: ежедневные проверки не оправданы.
 Скидки: Steam в трёх регионах (Россия, Казахстан, США) — в посте сравнение цен.
@@ -65,7 +65,7 @@ FEEDS = [
     ("Humble", "https://feed.eikowagenknecht.com/lootscraper_humble_game.xml", 40),
     ("Steam", "https://feed.eikowagenknecht.com/lootscraper_steam_game.xml", 40),
     ("Халява (RU)", "https://vgtimes.ru/rss.xml", 40),
-    ("PS Plus", "https://blog.playstation.com/feed/", 40),
+    ("PS Plus", "https://blog.playstation.com/category/ps-plus/feed/", 40),
 ]
 
 # Amazon Prime Gaming проверяем раз в неделю: раздачи там обновляются
@@ -138,6 +138,7 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1].lower()
 
 def _child(el, name: str):
+    name = name.lower()
     for c in el:
         if _local(c.tag) == name:
             return c
