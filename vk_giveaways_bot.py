@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.1 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: RSS/Atom-лента LootScraper (Epic, GOG, Steam, Prime Gaming, Humble,
 Epic Mobile, App Store, Google Play) + русскоязычная лента VGTimes.
@@ -12,6 +12,7 @@ Epic Mobile, App Store, Google Play) + русскоязычная лента VGT
 Картинки: обложка прикрепляется к посту (Steam — по appid, раздачи — og:image
 со страницы раздачи); любые форматы (в т.ч. WebP) конвертируются в JPEG.
 Скачивание картинок — с браузерным UA, Referer и повторными попытками.
+seen.json при повреждении самовосстанавливается (спасение записей регуляркой).
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск раз в день
 по расписанию (см. cron в vk_giveaways.yml).
@@ -79,7 +80,7 @@ STEAM_MAX_PER_RUN = 2      # максимум скидок Steam за один �
 STEAM_MIN_RATING = 70      # минимальный % положительных отзывов (0 = без фильтра)
 
 # Слова в заголовке/описании, при которых пост пропускается (lowercase)
-BLOCK_WORDS = []
+BLOCK_WORDS = list()
 
 # Для общих новостных лент: пост публикуется, только если в заголовке
 # есть одно из этих слов.
@@ -134,7 +135,7 @@ def parse_feed(xml_bytes: bytes):
     title, link, summary, published."""
     root = ET.fromstring(xml_bytes)
     entries = [el for el in root.iter() if _local(el.tag) in ("item", "entry")]
-    items = []
+    items = list()
     for e in entries:
         title = html.unescape(_text(e, "title"))
 
@@ -174,17 +175,18 @@ def parse_feed(xml_bytes: bytes):
     return items
 
 def fetch_feed(url: str, attempts: int = 2):
-    """Читает ленту; при сбое повторяет попытку (ленты иногда подвисают)."""
+    """Читает ленту; при сбое повторяет попытку (ленты иногда подвисают).
+    Тайм-аут 40 секунд: LootScraper отвечает медленно, но отвечает."""
     for n in range(1, attempts + 1):
         try:
-            items = parse_feed(http_get(url))
+            items = parse_feed(http_get(url, timeout=40))
             print(f"[ok] лента: {url} — записей: {len(items)}")
             return items
         except Exception as e:
             print(f"[warn] лента недоступна (попытка {n}/{attempts}): {url} — {e}")
             if n < attempts:
                 time.sleep(3)
-    return []
+    return list()
 
 # ============================ Скидки Steam ============================
 
@@ -235,7 +237,7 @@ def fetch_steam_rating(appid) -> tuple:
                f"?appid={appid}&l=russian")
         raw = http_get(url, timeout=15, headers=hdrs).decode("utf-8", "ignore")
         data = json.loads(raw)
-        rs = (data.get("response") or {}).get("review_summary") or {}
+        rs = (data.get("response") or dict()).get("review_summary") or dict()
         pct = rs.get("positive_percent")
         if pct is not None:
             pct = int(pct)
@@ -261,12 +263,12 @@ def fetch_steam_rating(appid) -> tuple:
                 pass
             if data is not None:
                 if data.get("success"):
-                    s = data.get("query_summary") or {}
+                    s = data.get("query_summary") or dict()
                     total = int(s.get("total_reviews") or 0)
                     pos = int(s.get("total_positive") or 0)
                     if total > 0:
-                        return round(pos / total * 100), rating_desc_ru(
-                            round(pos / total * 100)), total
+                        p = round(pos / total * 100)
+                        return p, rating_desc_ru(p), total
                     last_err = "query_summary пуст"
                 else:
                     last_err = f"success={data.get('success')}"
@@ -274,7 +276,7 @@ def fetch_steam_rating(appid) -> tuple:
                 # Пришёл HTML — если это страница игры, рейтинг есть в подсказке
                 r = _parse_rating_from_page(raw)
                 if r:
-                    print(f"[info] {appid}: рейтинг из HTML-ответа ({r[2]}%)")
+                    print(f"[info] {appid}: рейтинг из HTML-ответа ({r[0]}%)")
                     return r
         except Exception as e:
             last_err = str(e)
@@ -325,7 +327,7 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
     url = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
 
     # appid -> {"title", "discount": {регион: "цена → цена (−%)"}, "pct_max"}
-    games = {}
+    games = dict()
     for label, cc, cur in regions:
         try:
             data = json.loads(http_get(url.format(cc),
@@ -334,7 +336,11 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
         except Exception as e:
             print(f"[warn] Steam specials ({cc}) недоступны: {e}")
             continue
-        items = ((data.get("specials") or {}).get("items")) or []
+        items = ((data.get("specials") or dict()).get("items")) or list()
+        qualifying = [i for i in items if i.get("discounted")
+                      and (i.get("discount_percent") or 0) >= min_discount]
+        print(f"[info] specials ({cc}): всего {len(items)}, "
+              f"со скидкой ≥{min_discount}%: {len(qualifying)}")
         for it in items:
             pct = it.get("discount_percent") or 0
             if not it.get("discounted") or pct < min_discount:
@@ -346,7 +352,7 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
             appid = it.get("id")
             g = games.setdefault(appid, {
                 "title": it.get("name", ""),
-                "discount": {},
+                "discount": dict(),
                 "pct_max": 0,
             })
             g["discount"][label] = (
@@ -355,7 +361,7 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
             )
             g["pct_max"] = max(g["pct_max"], pct)
 
-    out = []
+    out = list()
     for appid, g in games.items():
         if not g["discount"]:
             continue
@@ -553,12 +559,26 @@ def publish(token: str, group_id: str, text: str, link: str = "",
 # ============================ Дедупликация ============================
 
 def load_seen() -> set:
+    """Читает seen.json; при повреждении пытается спасти записи регуляркой
+    и перезаписать файл чистым JSON. Так бот не начнёт с пустой базы
+    и не завалит стену повторами."""
     if os.path.exists(SEEN_FILE):
         try:
             with open(SEEN_FILE, encoding="utf-8") as f:
                 return set(json.load(f))
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[warn] seen.json повреждён ({e}) — пробую спасти записи")
+            try:
+                with open(SEEN_FILE, encoding="utf-8", errors="ignore") as f:
+                    raw = f.read()
+                keys = set(re.findall(r'"([^"]+)"', raw))
+                if keys:
+                    print(f"[ok] восстановлено записей: {len(keys)}")
+                    save_seen(keys)  # перезаписываем файл чистой версией
+                    return keys
+            except Exception:
+                pass
+            print("[warn] спасти не удалось — начинаю с пустой базы")
     return set()
 
 def save_seen(seen: set):
@@ -583,7 +603,7 @@ def main():
         dry_run = True
 
     seen = load_seen()
-    queue = []  # (rubric, kind, obj)
+    queue = list()  # (rubric, kind, obj)
 
     # --- Скидки Steam в приоритете ---
     for d in fetch_steam_deals(STEAM_REGIONS, STEAM_MIN_DISCOUNT,
@@ -592,7 +612,7 @@ def main():
 
     # --- Раздачи из лент ---
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
-    giveaways = []
+    giveaways = list()
     for rubric, url in FEEDS:
         for it in fetch_feed(url):
             key = item_key(it)
