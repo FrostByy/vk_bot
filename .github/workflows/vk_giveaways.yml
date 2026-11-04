@@ -1,11 +1,12 @@
 name: VK giveaways bot
 
-# Запуск по расписанию (раз в день) + кнопка "Run workflow" в Actions.
-# cron — время в UTC. 09:00 UTC = 12:00 по Москве.
+# Запуск по расписанию (два раза в день) + кнопка "Run workflow" в Actions.
+# cron — время в UTC: 09:23 UTC = 12:23 по Москве, 12:50 UTC = 15:50 по Москве.
 # Хотите другое время публикации — поменяйте часы в cron.
 on:
   schedule:
-    - cron: '0 9 * * *'
+    - cron: '23 9 * * *'  # Runs at 09:23 UTC (12:23 MSK)
+    - cron: '50 12 * * *' # Runs at 12:50 UTC (15:50 MSK)
   workflow_dispatch:
 
 # Разрешаем workflow коммитить seen.json обратно в репозиторий
@@ -34,7 +35,6 @@ jobs:
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
-          VK_USER_TOKEN: ${{ secrets.VK_USER_TOKEN }}
         run: python vk_giveaways_bot.py
 
       # Бот обновляет seen.json — коммитим его обратно, чтобы
