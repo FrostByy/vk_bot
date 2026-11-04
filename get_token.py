@@ -1,15 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Получение пользовательского токена VK — два варианта.
+"""Получение пользовательского токена VK ID (приложение Giveaways Bot).
 
-Вариант A (legacy, самый простой):
-    python get_token.py legacy
-    → откройте ссылку, разрешите доступ, браузер попадёт на
-      blank.html#access_token=... — скопируйте ЭТОТ адрес и
-      запустите python get_token.py (скрипт вытащит токен сам).
-
-Вариант B (VK ID с обменом кода):
-    python get_token.py gen   → ссылка, разрешить доступ
-    python get_token.py       → вставить адрес blank.html?code=...
+    python get_token.py gen   → ссылка, разрешить доступ,
+                                браузер попадёт на example.com/auth?code=...
+    python get_token.py       → вставить этот адрес целиком — получишь токен.
 """
 import base64
 import hashlib
@@ -20,9 +14,9 @@ import sys
 import urllib.parse
 import urllib.request
 
-CLIENT_ID = "54868937"
-REDIRECT_URI = "https://oauth.vk.com/blank.html"
-SCOPES = "photos,wall,groups,offline"   # offline = токен без срока жизни
+CLIENT_ID = "54876735"
+REDIRECT_URI = "https://example.com/auth"
+SCOPES = "wall photos groups offline"     # offline = токен без срока жизни
 PKCE_FILE = "pkce.json"
 
 SSL_CONTEXT = ssl._create_unverified_context()
@@ -38,14 +32,14 @@ def print_id_url(prompt: str):
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
         "response_type": "code",
-        "scope": SCOPES.replace(",", " "),
+        "scope": SCOPES,
         "state": "bot123",
         "code_challenge": challenge,
         "code_challenge_method": "S256",
     })
     if prompt:
         url += "&prompt=" + prompt
-    print("Вариант B (VK ID), ссылка:\n")
+    print("VK ID, ссылка:\n")
     print(url)
 
 
@@ -54,37 +48,9 @@ def stage_gen(prompt=""):
     print("\nPKCE-пара сохранена. Далее: get_token.py без аргумента.")
 
 
-def stage_legacy():
-    url = "https://oauth.vk.com/authorize?" + urllib.parse.urlencode({
-        "client_id": CLIENT_ID,
-        "redirect_uri": REDIRECT_URI,
-        "display": "page",
-        "scope": SCOPES,
-        "response_type": "token",
-        "v": "5.199",
-        "state": "bot123",
-    })
-    print("Вариант A (legacy), ссылка:\n")
-    print(url)
-    print("\nРазрешите доступ, попадёте на blank.html#access_token=... — "
-          "скопируйте адрес из адресной строки ЦЕЛИКОМ и запустите "
-          "get_token.py без аргумента.")
-
-
 def stage_exchange():
     raw = input("Вставьте полный адрес из адресной строки: ").strip()
 
-    # 1) Явный токен из legacy-потока: blank.html#access_token=...
-    frag = urllib.parse.parse_qs(urllib.parse.urlparse(raw).fragment)
-    if "access_token" in frag:
-        print("\nВАШ ТОКЕН:", frag["access_token"][0])
-        print("Срок действия:", frag.get("expires_in", ["—"])[0], "секунд "
-              "(0 = бессрочный, scope offline)")
-        return
-
-    # 2) Обмен кода (поток VK ID)
-    with open(PKCE_FILE, encoding="utf-8") as f:
-        verifier = json.load(f)["verifier"]
     q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
     if "error" in q:
         print("VK вернул ошибку:", q.get("error_description", q["error"]))
@@ -92,9 +58,11 @@ def stage_exchange():
     code = (q.get("code") or [""])[0]
     device_id = (q.get("device_id") or [""])[0]
     if not code:
-        print("В адресе нет ни access_token, ни code. Скопируйте адрес "
-              "целиком.")
+        print("В адресе нет code. Скопируйте адрес ЦЕЛИКОМ.")
         return
+
+    with open(PKCE_FILE, encoding="utf-8") as f:
+        verifier = json.load(f)["verifier"]
 
     body = {
         "grant_type": "authorization_code",
@@ -122,6 +90,8 @@ def stage_exchange():
     print(json.dumps(resp, indent=2, ensure_ascii=False))
     if "access_token" in resp:
         print("\nВАШ ТОКЕН:", resp["access_token"])
+        print("Scope:", resp.get("scope", "—"))
+        print("Вставьте его в run_bot.bat в строку VK_USER_TOKEN.")
 
 
 if __name__ == "__main__":
@@ -130,8 +100,5 @@ if __name__ == "__main__":
         stage_gen()
     elif arg == "genconsent":
         stage_gen("consent")
-    elif arg == "legacy":
-        stage_legacy()
     else:
         stage_exchange()
-
