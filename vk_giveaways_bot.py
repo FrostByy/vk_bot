@@ -15,6 +15,8 @@ Steam) + русскоязычная лента VGTimes + анонсы PlayStatio
 Картинки: обложка прикрепляется к посту (Steam — по appid, раздачи — og:image
 со страницы раздачи); любые форматы (в т.ч. WebP) конвертируются в JPEG.
 Скачивание картинок — с браузерным UA, Referer и повторными попытками.
+Статьи-источники (VGTimes, блог PlayStation) бот раскрывает и подменяет
+ссылку на пост первой прямой ссылкой на игру в магазине.
 seen.json при повреждении самовосстанавливается (спасение записей регуляркой).
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск раз в день
@@ -433,6 +435,32 @@ def fetch_page_image(page_url: str) -> str:
         print(f"[warn] страница раздачи недоступна: {e}")
     return ""
 
+# Ссылки на страницы игр в магазинах — ищем их в статьях-источниках
+STORE_LINK_PATTERNS = [
+    r'https?://store\.epicgames\.com/[^\s"\'<>()]+',
+    r'https?://store\.steampowered\.com/app/[^\s"\'<>()]+',
+    r'https?://(?:www\.)?gog\.com/[^\s"\'<>()]+',
+    r'https?://(?:www\.)?humblebundle\.com/(?:games|store|bundle)/[^\s"\'<>()]+',
+    r'https?://store\.playstation\.com/[^\s"\'<>()]+',
+]
+
+def find_store_link(article_url: str) -> str:
+    """Открывает статью (VGTimes, блог PlayStation) и ищет в ней первую
+    ссылку на страницу игры в магазине. Если не нашла — возвращает ''."""
+    try:
+        page = http_get(article_url, timeout=20,
+                        headers={"User-Agent": STEAM_UA,
+                                 "Referer": "https://www.google.com/"}
+                        ).decode("utf-8", "ignore")
+    except Exception as e:
+        print(f"[warn] статья не открылась: {e}")
+        return ""
+    for pat in STORE_LINK_PATTERNS:
+        m = re.search(pat, page)
+        if m:
+            return m.group(0).rstrip('",;').replace("&amp;", "&")
+    return ""
+
 def to_jpeg(data: bytes) -> bytes:
     """Конвертирует картинку (например WebP) в JPEG для ВК."""
     try:
@@ -676,9 +704,18 @@ def main():
             text = build_deal_post(rubric, obj)
             key = obj["key"]
         else:
-            text = build_post(rubric, obj)
             key = item_key(obj)
         link = obj.get("link", "")
+
+        # --- статья → прямая ссылка на игру в магазине ---
+        if kind == "giveaway" and link:
+            game_link = find_store_link(link)
+            if game_link:
+                print(f"[ok] ссылка на игру в магазине: {game_link[:90]}")
+                link = game_link
+                obj = dict(obj, link=game_link)
+        if kind == "giveaway":
+            text = build_post(rubric, obj)
 
         # --- картинка для поста ---
         img_url = obj.get("image_url", "")
