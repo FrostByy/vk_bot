@@ -16,7 +16,8 @@ Steam) + русскоязычная лента VGTimes + анонсы PlayStatio
 со страницы раздачи); любые форматы (в т.ч. WebP) конвертируются в JPEG.
 Скачивание картинок — с браузерным UA, Referer и повторными попытками.
 Статьи-источники (VGTimes, блог PlayStation) бот раскрывает и подменяет
-ссылку на пост первой прямой ссылкой на игру в магазине.
+ссылку на пост прямой ссылкой на игру в магазине; конкретная страница
+игры ценнее общей витрины раздач.
 seen.json при повреждении самовосстанавливается (спасение записей регуляркой).
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск раз в день
@@ -444,9 +445,17 @@ STORE_LINK_PATTERNS = [
     r'https?://store\.playstation\.com/[^\s"\'<>()]+',
 ]
 
+# Общие витрины без конкретной игры — годятся только как запасной вариант
+GENERIC_STORE_LINKS = (
+    "store.epicgames.com/free-games",
+    "store.epicgames.com/en-US/free-games",
+)
+
 def find_store_link(article_url: str) -> str:
-    """Открывает статью (VGTimes, блог PlayStation) и ищет в ней первую
-    ссылку на страницу игры в магазине. Если не нашла — возвращает ''."""
+    """Открывает статью (VGTimes, блог PlayStation) и ищет в ней ссылку
+    на страницу игры в магазине. Конкретная страница игры ценнее общей
+    витрины раздач: её возвращаем сразу, витрину держим в запасе.
+    Если ничего не нашла — возвращает ''."""
     try:
         page = http_get(article_url, timeout=20,
                         headers={"User-Agent": STEAM_UA,
@@ -455,11 +464,16 @@ def find_store_link(article_url: str) -> str:
     except Exception as e:
         print(f"[warn] статья не открылась: {e}")
         return ""
+    fallback = ""
     for pat in STORE_LINK_PATTERNS:
-        m = re.search(pat, page)
-        if m:
-            return m.group(0).rstrip('",;').replace("&amp;", "&")
-    return ""
+        for m in re.finditer(pat, page):
+            url = m.group(0).rstrip('",;').replace("&amp;", "&")
+            if any(g in url for g in GENERIC_STORE_LINKS):
+                if not fallback:
+                    fallback = url
+            else:
+                return url
+    return fallback
 
 def to_jpeg(data: bytes) -> bytes:
     """Конвертирует картинку (например WebP) в JPEG для ВК."""
