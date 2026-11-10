@@ -1,101 +1,134 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""notify_vk.py — модуль алертов от бота админу через личку сообщества ВК.
+"""
+notify_vk.py — алерт о падении бота в личку админу через сообщения сообщества.
 
-Принципы:
-- Никогда не падает сам: любая ошибка алерта лишь печатается в лог, бот продолжает работать.
-- Работает только если заданы секреты VK_TOKEN и VK_ADMIN_ID; иначе тихо пропускает.
+Подключение в боте (в самом низу vk_giveaways_bot.py):
+
+    if __name__ == "__main__":
+        try:
+            main()
+        except Exception as _e:
+            try:
+                import notify_vk
+                notify_vk.alert_crash(_e)
+            except Exception:
+                pass
+            raise
+
+Требует переменные окружения:
+  VK_TOKEN     — ключ доступа сообщества (права: Управление сообществом +
+                 Сообщения сообщества; в Actions берётся из GitHub Secrets)
+  VK_ADMIN_ID  — числовой ID админа, кому шлётся алерт
+
+Если что-то из этого не задано — модуль молчит и ничего не ломает.
+
+Локальная проверка (PowerShell):
+  $env:VK_TOKEN = "ключ_сообщества"
+  $env:VK_ADMIN_ID = "ваш_id"
+  python notify_vk.py "тест алерта"
+
+ВАЖНО: сообщество может писать пользователю только ПОСЛЕ того, как
+пользователь сам написал сообществу первым. Откройте диалог с сообществом
+и отправьте любое сообщение — после этого алерты гарантированно доходят.
 """
 
-import json
 import os
+import sys
+import json
 import time
 import traceback
-import urllib.parse
 import urllib.request
+import urllib.parse
 
-API_URL = "https://api.vk.com/method/"
-API_VERSION = "5.199"
-
-
-def _call(method: str, params: dict):
-    """Один вызов VK API. Возвращает response или кидает RuntimeError с текстом ошибки."""
-    params = dict(params)
-    params["access_token"] = os.environ.get("VK_TOKEN", "")
-    params["v"] = API_VERSION
-    data = urllib.parse.urlencode(params).encode("utf-8")
-    req = urllib.request.Request(API_URL + method, data=data)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    if "error" in payload:
-        err = payload["error"]
-        raise RuntimeError(
-            f"VK error {err.get('error_code')}: {err.get('error_msg')}"
-        )
-    return payload.get("response")
+VK_API_URL = "https://api.vk.com/method/"
+VK_API_VERSION = "5.199"
 
 
-def _run_link() -> str:
-    """Ссылка на упавший прогон в GitHub Actions (если переменные окружения есть)."""
-    repo = os.environ.get("GITHUB_REPOSITORY")
-    run_id = os.environ.get("GITHUB_RUN_ID")
-    if repo and run_id:
-        return f"https://github.com/{repo}/actions/runs/{run_id}"
+def _env(name: str) -> str:
+    return (os.environ.get(name) or "").strip()
+
+
+def configured() -> bool:
+    return bool(_env("VK_TOKEN") and _env("VK_ADMIN_ID"))
+
+
+def run_url() -> str:
+    """Ссылка на упавший прогон в GitHub Actions (если запущен там)."""
+    server = _env("GITHUB_SERVER_URL")
+    repo = _env("GITHUB_REPOSITORY")
+    run_id = _env("GITHUB_RUN_ID")
+    if server and repo and run_id:
+        return f"{server}/{repo}/actions/runs/{run_id}"
     return ""
 
 
-def send_admin_alert(text: str) -> bool:
-    """Шлёт сообщение админу от имени сообщества. Возвращает True, если отправилось."""
-    token = os.environ.get("VK_TOKEN", "")
-    admin_id = os.environ.get("VK_ADMIN_ID", "")
-
-    # Локальный запуск без секретов: молча пропускаем (не мешает dry-run).
-    if not token or not admin_id:
+def send(text: str) -> bool:
+    """Шлёт сообщение админу от имени сообщества. True — доставлено."""
+    token, admin = _env("VK_TOKEN"), _env("VK_ADMIN_ID")
+    if not token or not admin:
         print("[alert] VK_TOKEN или VK_ADMIN_ID не заданы — алерт не отправлен.")
         return False
-
-    # Лимит ВК на длину сообщения — 4096 символов, обрезаем с запасом.
-    if len(text) > 3900:
-        text = text[:3900] + "\n…(обрезано)"
-
+    params = {
+        "access_token": token,
+        "v": VK_API_VERSION,
+        "user_id": admin,
+        "message": text[:3900],
+        "random_id": str(time.time_ns()),  # защита от дублей ВК
+    }
+    req = urllib.request.Request(
+        VK_API_URL + "messages.send",
+        data=urllib.parse.urlencode(params).encode(),
+        headers={"User-Agent": "VK Giveaways Bot"},
+    )
     try:
-        _call(
-            "messages.send",
-            {
-                "user_id": admin_id,
-                "random_id": int(time.time() * 1000) % 10**9,
-                "message": text,
-                "dont_parse_links": "1",
-            },
-        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            resp = json.loads(r.read())
+        if "error" in resp:
+            print(f"[alert] не отправлен: {resp['error'].get('error_msg', resp['error'])}")
+            return False
+        print("[alert] отправлен: сообщение доставлено админу")
         return True
     except Exception as e:
-        # Алерт не должен ронять бот и не должен зациклиться на собственных ошибках.
-        print(f"[alert] не удалось отправить алерт: {e}")
+        print(f"[alert] не отправлен (сеть/API): {e}")
         return False
 
 
-def alert_crash(exc: BaseException) -> bool:
-    """Формирует и отправляет отчёт о падении: дата, ошибка, стек, ссылка на прогон."""
-    stamp = time.strftime("%d.%m.%Y %H:%M %Z") or ""
-    parts = [
-        "❌ Бот упал",
-        f"Когда: {stamp}",
-        "",
-        f"Ошибка: {exc}",
-        "",
-        "Стек:",
-        traceback.format_exc(),
-    ]
-    link = _run_link()
-    if link:
-        parts += ["", f"Лог запуска: {link}"]
-    return send_admin_alert("\n".join(parts))
+def alert_crash(exc: BaseException) -> None:
+    """Собирает сводку о падении и отправляет админу. Сбои отправки
+    не бросают исключений — после алерта бот всё равно честно упадёт."""
+    try:
+        tb = traceback.format_exception(type(exc), exc, exc.__traceback__)
+        last = "\n".join(tb[-2:]).strip() if tb else str(exc)
+        msg = (
+            "❌ Бот упал при прогоне\n"
+            f"Когда: {time.strftime('%d.%m.%Y %H:%M:%S')}\n"
+            f"Ошибка: {type(exc).__name__}: {exc}\n\n"
+            f"{last[:1200]}"
+        )
+        url = run_url()
+        if url:
+            msg += f"\n\nЛог прогона: {url}"
+        else:
+            msg += "\n\n(локальный запуск — полный лог в консоли)"
+        send(msg)
+    except Exception as e:
+        print(f"[alert] сбой при сборке алерта (не критично): {e}")
+
+
+def report_error() -> None:
+    """Псевдоним для вызова внутри except: берёт активное исключение сам."""
+    exc = sys.exc_info()[1]
+    if exc is not None:
+        alert_crash(exc)
 
 
 if __name__ == "__main__":
-    # Ручная проверка: python notify_vk.py "тест"
-    import sys
-
-    msg = sys.argv[1] if len(sys.argv) > 1 else "🔔 Тестовый алерт от бота"
-    ok = send_admin_alert(msg)
-    print("Отправлено" if ok else "Не отправлено (см. лог выше)")
+    text = " ".join(sys.argv[1:]).strip() or "тест алерта"
+    if not configured():
+        print("[alert] VK_TOKEN или VK_ADMIN_ID не заданы — алерт не отправлен.")
+        print("Задайте переменные окружения, например (PowerShell):")
+        print('  $env:VK_TOKEN = "ключ_сообщества"')
+        print('  $env:VK_ADMIN_ID = "206906140"')
+    else:
+        send(text)
