@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.6 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -24,6 +24,11 @@ seen.json при повреждении самовосстанавливаетс
 по московскому времени — время публикации не зависит от задержек GitHub
 Actions. Запасные ветки публикации (без картинки) выходят сразу.
 При PUBLISH_SCHEDULED = False бот публикует сразу, как в v5.5.
+
+Начиная с v5.7: в постах раздач — дедлайн из ленты («⏳ Успей до …»),
+чистые заголовки мобильных раздач («LOK Digital (iOS)» вместо
+«Apple App Store (Game, iOS) - LOK Digital») и призыв поставить лайк
+в конце поста (CTA_TEXT). Скидки Steam не изменены.
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск дважды в день
 по расписанию (см. cron в vk_giveaways.yml).
@@ -53,7 +58,7 @@ import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 
 # ============================ НАСТРОЙКИ ============================
@@ -89,6 +94,10 @@ POST_DELAY_SECONDS = 0     # пауза между постами внутри �
 ONLY_FRESH_DAYS = 14       # игнорировать записи старше N дней
 
 SEEN_FILE = "seen.json"
+
+# --- Призыв в конце постов раздач (v5.7) ---
+# Пустая строка "" = призыв не добавлять.
+CTA_TEXT = "Забрал? Плюсни \U0001F44D — так я пойму, что постить чаще."
 
 # --- Отложенная публикация (v5.6) ---
 # Пост уходит в отложку ВК (wall.post с publish_date) и выходит сам в
@@ -591,18 +600,118 @@ def vk_api(method: str, token: str, **params):
         raise RuntimeError(resp["error"].get("error_msg", str(resp["error"])))
     return resp["response"]
 
+# ============================ Дедлайн и заголовок (v5.7) ============================
+
+# Названия месяцев в родительном падеже (для строки «⏳ Успей до 15 ноября»)
+MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня",
+              "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+
+# Стемы русских названий месяцев для поиска дат в тексте ленты
+# («до 15 ноября», «раздача идёт до 3 мая» и т.п.). Стемы короткие, но
+# осмысленные: «ма» не используем, чтобы не ловить «мастер» и прочее.
+MONTHS_RU = {
+    "январ": 1, "феврал": 2, "март": 3, "апрел": 4,
+    "мая": 5, "мае": 5, "май": 5,
+    "июн": 6, "июл": 7, "август": 8, "сентябр": 9,
+    "октябр": 10, "ноябр": 11, "декабр": 12,
+}
+# «15 ноября», «15 ноября 2027», «3-го мая»
+_MONTH_RE = re.compile(r'(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?', re.I)
+# Даты вида 2026-11-15 (LootScraper и многие ленты пишут даты в ISO)
+_ISO_RE = re.compile(r'(\d{4})-(\d{2})-(\d{2})')
+
+def extract_deadline(text: str) -> str:
+    """Ищет в тексте дату окончания раздачи и возвращает строку-дедлайн:
+    '⏳ Успей до 15 ноября'. Берём самую раннюю будущую дату в пределах
+    60 дней; дата без года, оказавшаяся в прошлом, трактуется как
+    следующий год. Ничего не нашли — возвращаем '', и строка в пост
+    просто не выводится (пост не ломается)."""
+    if not text:
+        return ""
+    today = date.today()
+    candidates = list()
+
+    for m in _ISO_RE.finditer(text):
+        try:
+            candidates.append(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        except ValueError:
+            continue
+
+    for m in _MONTH_RE.finditer(text):
+        mon = None
+        stem = m.group(2).lower()
+        for s, num in MONTHS_RU.items():
+            if stem.startswith(s):
+                mon = num
+                break
+        if mon is None:
+            continue
+        d = int(m.group(1))
+        if not 1 <= d <= 31:
+            continue
+        year = int(m.group(3)) if m.group(3) else today.year
+        try:
+            dt = date(year, mon, d)
+        except ValueError:
+            continue
+        if dt < today and m.group(3) is None:
+            # Дата без года оказалась в прошлом — скорее всего имелся в виду
+            # следующий год (раздачи «до марта» уже следующего года).
+            try:
+                dt = date(today.year + 1, mon, d)
+            except ValueError:
+                continue
+        candidates.append(dt)
+
+    future = [d for d in candidates if today <= d <= today + timedelta(days=60)]
+    if not future:
+        return ""
+    dt = min(future)
+    return f"\u23F3 Успей до {dt.day} {MONTHS_GEN[dt.month - 1]}"
+
+# Заголовки мобильных раздач приходят в виде
+# «Apple App Store (Game, iOS) - LOK Digital» — приводим к «LOK Digital (iOS)»
+PLATFORM_PREFIX_RE = re.compile(
+    r'^(?P<store>Apple App Store|Google Play|Epic Mobile|Epic Games Store|'
+    r'Steam|GOG|Humble)\s*\((?P<plat>[^)]*)\)\s*[-\u2013\u2014]\s*(?P<name>.+)$',
+    re.I)
+
+def clean_title(raw: str) -> str:
+    """Нормализует заголовок раздачи: убирает префикс витрины, платформу
+    переносит в скобки в конце. Обычные заголовки не трогает."""
+    m = PLATFORM_PREFIX_RE.match(raw.strip())
+    if not m:
+        return raw
+    name = m.group("name").strip()
+    plat = m.group("plat").strip()
+    if not name:
+        return raw
+    low = plat.lower()
+    if "ios" in low:
+        return f"{name} (iOS)"
+    if "android" in low:
+        return f"{name} (Android)"
+    if plat:
+        return f"{name} ({plat})"
+    return name
+
 # ============================ Пост ============================
 
 def build_post(rubric: str, item: dict) -> str:
     e = EMOJI.get(rubric, "\U0001F381")
-    parts = [f'{e} РАЗДАЧА | {rubric}', "", f"\u25B8 {item['title']}", ""]
+    parts = [f'{e} РАЗДАЧА | {rubric}', "", f"\u25B8 {clean_title(item['title'])}", ""]
     if rubric == "PS Plus":
         parts += ["Игры месяца доступны подписчикам PS Plus "
                   "(Essential, Extra и Premium).", ""]
     if item["summary"]:
         parts += [item["summary"][:300], ""]
+    deadline = extract_deadline(item.get("summary", ""))
+    if deadline:
+        parts += [deadline, ""]
     parts.append(item["link"])
     parts.append("")
+    if CTA_TEXT:
+        parts += [CTA_TEXT, ""]
     parts.append("#\u0440\u0430\u0437\u0434\u0430\u0447\u0430 #\u0445\u0430\u043b\u044f\u0432\u0430")
     return "\n".join(parts)
 
