@@ -2,7 +2,8 @@ name: VK giveaways bot
 
 # Запуск по расписанию (два раза в день) + кнопка "Run workflow" в Actions.
 # cron — время в UTC: 09:23 UTC = 12:23 по Москве, 12:50 UTC = 15:50 по Москве.
-# Хотите другое время публикации — поменяйте часы в cron.
+# Время публикации поста задаётся в самом боте (POST_HOUR/POST_MINUTE) —
+# посты уходят в отложку ВК и выходят ровно в назначенный час.
 on:
   schedule:
     - cron: '23 9 * * *'  # Runs at 09:23 UTC (12:23 MSK)
@@ -35,6 +36,8 @@ jobs:
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
+          VK_USER_TOKEN: ${{ secrets.VK_TOKEN_USER }}
+          VK_ADMIN_ID: ${{ secrets.VK_ADMIN_ID }}
         run: python vk_giveaways_bot.py
 
       # Бот обновляет seen.json — коммитим его обратно, чтобы
