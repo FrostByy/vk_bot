@@ -763,4 +763,9 @@ def main():
             time.sleep(POST_DELAY_SECONDS)
 
 if __name__ == "__main__":
-    main()
+           try:
+               main()
+           except Exception as _e:
+               import notify_vk
+               notify_vk.alert_crash(_e)
+               raise
