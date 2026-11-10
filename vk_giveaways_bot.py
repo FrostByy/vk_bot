@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.6 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -12,7 +12,7 @@ Steam) + русскоязычная лента VGTimes + анонсы PlayStatio
 Фильтр качества: игры с рейтингом отзывов ниже порога не публикуются.
 Рейтинг добывается каскадом: Web API Steam → JSON-эндпоинт отзывов →
 страница магазина с куками → SteamSpy (сторонний каталог).
-Картинки: обложка прикрепляется к посту (Steam — по appid, раздачи — og:image
+Картинки: обложка прикрепляется к посту (Steam — по appid, раздача — og:image
 со страницы раздачи); любые форматы (в т.ч. WebP) конвертируются в JPEG.
 Скачивание картинок — с браузерным UA, Referer и повторными попытками.
 Статьи-источники (VGTimes, блог PlayStation) бот раскрывает и подменяет
@@ -20,8 +20,13 @@ Steam) + русскоязычная лента VGTimes + анонсы PlayStatio
 игры ценнее общей витрины раздач.
 seen.json при повреждении самовосстанавливается (спасение записей регуляркой).
 
-Посты выходят с шагом в сутки: один пост за запуск + запуск раз в день
-по расписанию (см. cron в vk_giveaways.yml).
+Отложенная публикация (новое в v5.6): бот уходит в отложку ВК и выходит
+на стену в POST_HOUR:POST_MINUTE по Москве (прайм-тайм). Если время
+публикации прошло или осталось меньше запаса — пост выходит сразу.
+Расписание запусков задаёт cron в vk_giveaways.yml.
+
+Посты выходят с шагом в сутки: один пост за запуск + запуск два раза
+в день по расписанию (см. cron в vk_giveaways.yml).
 
 Если переменные VK_TOKEN / VK_GROUP_ID не заданы (локальный запуск),
 бот автоматически переходит в режим dry-run: только печать постов в консоль,
@@ -48,6 +53,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 
 # ============================ НАСТРОЙКИ ============================
 
@@ -82,6 +88,23 @@ POST_DELAY_SECONDS = 0     # пауза между постами внутри �
 ONLY_FRESH_DAYS = 14       # игнорировать записи старше N дней
 
 SEEN_FILE = "seen.json"
+
+# --- Время публикации (новое в v5.6) ---
+# Пост уходит в отложку ВК (wall.post с publish_date) и выходит на стену
+# в прайм-тайм. Если время уже прошло или осталось меньше запаса —
+# пост публикуется сразу, ничего не теряется.
+POST_HOUR = 19                 # час публикации по Москве
+POST_MINUTE = 0                # минуты публикации
+PUBLISH_SCHEDULED = True       # False = публиковать сразу, как раньше
+SCHEDULE_MARGIN_MINUTES = 10   # если до публикации осталось меньше — сразу
+
+# Часовой пояс Москвы. На Windows zoneinfo иногда требует пакет tzdata —
+# тогда (и на всякий случай вообще) используем жёсткий UTC+3: в России
+# летнего времени нет, смещение постоянное.
+try:
+    MSK = ZoneInfo("Europe/Moscow")
+except Exception:
+    MSK = timezone(timedelta(hours=3))
 
 # --- Скидки Steam ---
 # Регионы: (название в посте, cc-код Steam, валюта)
@@ -589,7 +612,10 @@ def build_deal_post(rubric: str, deal: dict) -> str:
               "#\u0441\u043a\u0438\u0434\u043a\u0430 #\u0438\u0433\u0440\u044b"]
     return "\n".join(parts)
 
-def vk_post(token: str, group_id: str, message: str, attachments: str = ""):
+def vk_post(token: str, group_id: str, message: str, attachments: str = "",
+            publish_ts: int = None):
+    """Публикует пост на стену. publish_ts — Unix-время отложки (опционально):
+    пост выйдет на стену сам в указанный момент."""
     params = {
         "owner_id": -int(group_id),
         "from_group": 1,
@@ -597,27 +623,32 @@ def vk_post(token: str, group_id: str, message: str, attachments: str = ""):
     }
     if attachments:
         params["attachments"] = attachments
+    if publish_ts:
+        params["publish_date"] = int(publish_ts)
     resp = vk_api("wall.post", token, **params)
     return resp["post_id"]
 
 def publish(token: str, group_id: str, text: str, link: str = "",
-            photo_att: str = ""):
-    """Публикует пост: сначала пробуем с картинкой, потом со ссылкой,
-    в крайнем случае — просто текст."""
+            photo_att: str = "", publish_ts: int = None):
+    """Публикует пост: сначала с картинкой (в отложку, если задано время),
+    потом со ссылкой, в крайнем случае — просто текст.
+    Запасные ветки публикуются сразу: раз что-то пошло не по плану,
+    пост лучше не оставлять в отложке, а показать сейчас."""
     if photo_att:
         try:
-            return vk_post(token, group_id, text, photo_att)
+            return vk_post(token, group_id, text, photo_att,
+                           publish_ts=publish_ts), publish_ts
         except Exception as e:
             print(f"[warn] пост с картинкой не удался: {e} — публикую без неё")
     if link:
         try:
-            return vk_post(token, group_id, text, link)
+            return vk_post(token, group_id, text, link), None
         except Exception as e:
             if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
                 print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
             else:
                 raise
-    return vk_post(token, group_id, text, "")
+    return vk_post(token, group_id, text, ""), None
 
 # ============================ Дедупликация ============================
 
@@ -650,6 +681,32 @@ def save_seen(seen: set):
 
 def item_key(item: dict) -> str:
     return item.get("link") or item.get("title", "")
+
+# ============================ Расписание публикации ============================
+
+SCHED_PREFIX = "__sched:"  # маркер «на эту дату пост уже запланирован»
+
+def next_publish_ts():
+    """Ближайшее POST_HOUR:POST_MINUTE по Москве (Unix-время) или None.
+    None = публикуем сразу: время уже прошло или осталось меньше запаса —
+    ВК не примет отложку в прошлое."""
+    now = datetime.now(MSK)
+    target = now.replace(hour=POST_HOUR, minute=POST_MINUTE,
+                         second=0, microsecond=0)
+    if target <= now:
+        return None
+    if (target - now).total_seconds() < SCHEDULE_MARGIN_MINUTES * 60:
+        return None
+    return int(target.timestamp())
+
+def fmt_msk(ts: int) -> str:
+    """Человекочитаемое время по Москве: '10.11 19:00 МСК'."""
+    return datetime.fromtimestamp(ts, MSK).strftime("%d.%m %H:%M МСК")
+
+def sched_marker(ts: int) -> str:
+    """Маркер для seen.json: на дату слота уже запланирован пост.
+    Нужен, чтобы второй прогон того же дня не втыкал второй пост в тот же слот."""
+    return SCHED_PREFIX + datetime.fromtimestamp(ts, MSK).date().isoformat()
 
 # ============================ main ============================
 
@@ -713,6 +770,32 @@ def main():
     # Скидки Steam — первыми
     queue.sort(key=lambda x: 0 if x[0] == "Скидки Steam" else 1)
 
+    # --- Отложенная публикация ---
+    publish_ts = None
+    if PUBLISH_SCHEDULED:
+        if dry_run:
+            ts = next_publish_ts()
+            if ts:
+                print(f"[info] (dry-run) пост ушёл бы в отложку на {fmt_msk(ts)}")
+            else:
+                print("[info] (dry-run) пост был бы опубликован сразу "
+                      "(время публикации близко или прошло)")
+        else:
+            publish_ts = next_publish_ts()
+            if publish_ts:
+                marker = sched_marker(publish_ts)
+                old = {k for k in seen if k.startswith(SCHED_PREFIX)}
+                if marker in old:
+                    print("[info] на сегодняшний слот пост уже запланирован — "
+                          "этот опубликую сразу")
+                    publish_ts = None
+                else:
+                    seen.difference_update(old)  # старые маркеры не копим
+                    seen.add(marker)
+                    print(f"[info] публикация в отложку: {fmt_msk(publish_ts)}")
+            else:
+                print("[info] время публикации близко или прошло — публикую сразу")
+
     for rubric, kind, obj in queue[:MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN]:
         if kind == "deal":
             text = build_deal_post(rubric, obj)
@@ -753,8 +836,12 @@ def main():
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
         try:
-            pid = publish(token, group_id, text, link, photo_att)
-            print(f"[ok] пост #{pid} опубликован: {obj.get('title', '')[:60]}")
+            pid, ts_used = publish(token, group_id, text, link, photo_att, publish_ts)
+            if ts_used:
+                print(f"[ok] пост #{pid} запланирован на {fmt_msk(ts_used)}: "
+                      f"{obj.get('title', '')[:60]}")
+            else:
+                print(f"[ok] пост #{pid} опубликован: {obj.get('title', '')[:60]}")
             seen.add(key)
             save_seen(seen)
         except Exception as e:
@@ -763,9 +850,12 @@ def main():
             time.sleep(POST_DELAY_SECONDS)
 
 if __name__ == "__main__":
-           try:
-               main()
-           except Exception as _e:
-               import notify_vk
-               notify_vk.alert_crash(_e)
-               raise
+    try:
+        main()
+    except Exception as _e:
+        try:
+            import notify_vk
+            notify_vk.alert_crash(_e)
+        except Exception as _a:
+            print(f"[alert] не отправлен: {_a}")
+        raise
