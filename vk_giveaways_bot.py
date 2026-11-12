@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.8 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -30,6 +30,16 @@ Actions. Запасные ветки публикации (без картинк
 «Apple App Store (Game, iOS) - LOK Digital») и призыв поставить лайк
 в конце поста (CTA_TEXT). Скидки Steam не изменены.
 
+Начиная с v5.8: seen.json обновляется ТОЛЬКО после подтверждённого успеха
+публикации (VK API вернул post_id). При падении поста запись не помечается —
+бот заберёт раздачу на следующем прогоне, и она больше не теряется навсегда
+(10–11.11.2026 так была потеряна For The King 2). Отложенный пост считается
+успешным, когда ВК принял его в отложку; если отложка не удалась и пост вышел
+сразу запасной веткой — слот на сегодня остаётся свободным для следующего
+поста. Сохранение seen.json отказоустойчиво: прежняя версия уходит в
+seen.json.bak, новая пишется во временный файл и атомарно заменяет основную.
+В dry-run seen.json не перезаписывается.
+
 Посты выходят с шагом в сутки: один пост за запуск + запуск дважды в день
 по расписанию (см. cron в vk_giveaways.yml).
 
@@ -53,6 +63,7 @@ import sys
 import json
 import time
 import html
+import shutil
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -748,31 +759,38 @@ def vk_post(token: str, group_id: str, message: str, attachments: str = "",
     return resp["post_id"]
 
 def publish(token: str, group_id: str, text: str, link: str = "",
-            photo_att: str = "", publish_date: datetime = None):
+            photo_att: str = "", publish_date: datetime = None) -> tuple:
     """Публикует пост: сначала пробуем с картинкой (она может уйти в отложку),
     потом со ссылкой, в крайнем случае — просто текст. Запасные ветки
-    публикуются сразу: недостоверный пост откладывать не стоит."""
+    публикуются сразу: недостоверный пост откладывать не стоит.
+    Возвращает (post_id, in_schedule): in_schedule=True только тогда, когда
+    пост реально принят ВК в отложку (publish_date задан и первая ветка
+    удалась). Исключение наружу — только если ни одна ветка не опубликовала
+    пост; по факту исключения запись в seen.json не попадает (v5.8)."""
     if photo_att:
         try:
-            return vk_post(token, group_id, text, photo_att, publish_date=publish_date)
+            pid = vk_post(token, group_id, text, photo_att, publish_date=publish_date)
+            return pid, publish_date is not None
         except Exception as e:
             print(f"[warn] пост с картинкой не удался: {e} — публикую без неё")
     if link:
         try:
-            return vk_post(token, group_id, text, link)
+            return vk_post(token, group_id, text, link), False
         except Exception as e:
             if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
                 print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
             else:
                 raise
-    return vk_post(token, group_id, text, "")
+    return vk_post(token, group_id, text, ""), False
 
 # ============================ Дедупликация ============================
 
-def load_seen() -> set:
+def load_seen(write_fix: bool = True) -> set:
     """Читает seen.json; при повреждении пытается спасти записи регуляркой
     и перезаписать файл чистым JSON. Так бот не начнёт с пустой базы
-    и не завалит стену повторами."""
+    и не завалит стену повторами.
+    write_fix=False (dry-run) — файл только читается, не перезаписывается:
+    dry-run вообще не должен трогать seen.json (v5.8)."""
     if os.path.exists(SEEN_FILE):
         try:
             with open(SEEN_FILE, encoding="utf-8") as f:
@@ -785,7 +803,8 @@ def load_seen() -> set:
                 keys = set(re.findall(r'"([^"]+)"', raw))
                 if keys:
                     print(f"[ok] восстановлено записей: {len(keys)}")
-                    save_seen(keys)  # перезаписываем файл чистой версией
+                    if write_fix:
+                        save_seen(keys)  # перезаписываем файл чистой версией
                     return keys
             except Exception:
                 pass
@@ -793,8 +812,24 @@ def load_seen() -> set:
     return set()
 
 def save_seen(seen: set):
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(seen), f, ensure_ascii=False)
+    """Сохраняет seen.json отказоустойчиво (v5.8): прежняя версия копируется
+    в seen.json.bak, новая пишется во временный файл и атомарно заменяет
+    основную — файл не может остаться наполовину записанным. Если записать
+    не удалось, прогон не падает: записи просто не будут помечены и на
+    следующем прогоне бот попробует их опубликовать заново."""
+    try:
+        if os.path.exists(SEEN_FILE):
+            try:
+                shutil.copyfile(SEEN_FILE, SEEN_FILE + ".bak")
+            except Exception:
+                pass  # бэкап не критичен — не мешаем основной записи
+        tmp = SEEN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(sorted(seen), f, ensure_ascii=False)
+        os.replace(tmp, SEEN_FILE)
+    except Exception as e:
+        print(f"[warn] seen.json НЕ сохранён: {e} — отмеченные записи "
+              f"появятся в очереди на следующем прогоне")
 
 def item_key(item: dict) -> str:
     return item.get("link") or item.get("title", "")
@@ -814,7 +849,9 @@ def main():
                   "(посты только в консоль, публикация не выполняется)")
         dry_run = True
 
-    seen = load_seen()
+    # dry-run не трогает seen.json: восстановление после повреждения
+    # откладываем до боевого прогона (v5.8)
+    seen = load_seen(write_fix=not dry_run)
     queue = list()  # (rubric, kind, obj)
 
     # --- Скидки Steam в приоритете ---
@@ -921,16 +958,26 @@ def main():
             continue
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
+        # --- публикация и пометка (v5.8) ---
+        # В seen.json запись попадает только после подтверждённого успеха:
+        # publish вернул post_id, значит ВК принял пост (в отложку или сразу).
+        # При падении — запись НЕ помечается, раздача/скидка не теряются.
         try:
-            pid = publish(token, group_id, text, link, photo_att, publish_date=slot)
-            when = f" (выйдет {slot.strftime('%d.%m %H:%M')} МСК)" if slot is not None else ""
-            print(f"[ok] пост #{pid} отправлен{when}: {obj.get('title', '')[:60]}")
+            pid, in_schedule = publish(token, group_id, text, link, photo_att,
+                                       publish_date=slot)
             seen.add(key)
-            if sched_key:
-                seen.add(sched_key)  # слот на сегодня занят
+            if in_schedule and sched_key:
+                seen.add(sched_key)  # слот на сегодня занят отложенным постом
             save_seen(seen)
+            if in_schedule:
+                when = f" (выйдет {slot.strftime('%d.%m %H:%M')} МСК)"
+            else:
+                when = " (запасной веткой, сразу)"
+            print(f"[ok] пост #{pid} отправлен{when}: {obj.get('title', '')[:60]}")
         except Exception as e:
             print(f"[err] пост не опубликован: {e}")
+            print("[info] запись НЕ добавлена в seen.json — "
+                  "бот попробует снова на следующем прогоне")
         if POST_DELAY_SECONDS:
             time.sleep(POST_DELAY_SECONDS)
 
