@@ -38,7 +38,23 @@ jobs:
           VK_GROUP_ID: ${{ secrets.VK_GROUP_ID }}
           VK_USER_TOKEN: ${{ secrets.VK_TOKEN_USER }}
           VK_ADMIN_ID: ${{ secrets.VK_ADMIN_ID }}
-        run: python vk_giveaways_bot.py
+          VK_REFRESH_TOKEN: ${{ secrets.VK_REFRESH_TOKEN }}
+          VK_DEVICE_ID: ${{ secrets.VK_DEVICE_ID }}
+        run: python vk_refresh_launcher.py
+
+      # Лаунчер сохранил новый refresh-токен? Обновляем им секрет,
+      # иначе после первого прогона цепочка оборвётся навсегда.
+      - name: Rotate refresh token
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -s vk_refresh_new.txt ]; then
+            gh secret set VK_REFRESH_TOKEN --repo FrostByy/vk_bot --body "$(cat vk_refresh_new.txt)"
+            rm vk_refresh_new.txt
+          else
+            echo "нового refresh-токена нет — секрет не трогаю"
+          fi
 
       # Бот обновляет seen.json — коммитим его обратно, чтобы
       # следующий запуск не опубликовал то же самое повторно.
