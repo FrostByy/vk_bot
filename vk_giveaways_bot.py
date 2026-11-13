@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.11 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.12 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -44,6 +44,14 @@ seen.json.bak, новая пишется во временный файл и а�
 (notify_tg.py): с картинкой — sendPhoto по URL (Telegram скачивает сам),
 без картинки — sendMessage. Переменные TG_TOKEN и TG_CHAT_ID; если не заданы,
 дубль тихо пропускается. Сбой Telegram никогда не влияет на публикацию в ВК.
+
+Начиная с v5.12: бот различает раздачу навсегда и бесплатные выходные
+(free weekend). Для временно бесплатных игр — шапка «БЕСПЛАТНЫЕ ВЫХОДНЫЕ»,
+хештег #бесплатныевыходные и отдельный призыв (CTA_WEEKEND_TEXT); обычные
+раздачи не изменены. Маркеры — FREE_WEEKEND_MARKERS (по заголовку и
+описанию записи ленты). Мотивация: пост про «Ил-2 Штурмовик: Битва за
+Сталинград» (free weekend) вышел с шапкой «РАЗДАЧА», хотя игра лишь
+временно бесплатна.
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск дважды в день
 по расписанию (см. cron в vk_giveaways.yml).
@@ -116,6 +124,21 @@ SEEN_FILE = "seen.json"
 # --- Призыв в конце постов раздач (v5.7) ---
 # Пустая строка "" = призыв не добавлять.
 CTA_TEXT = "Забрал? Плюсни \U0001F44D — так я пойму, что постить чаще."
+
+# --- v5.12: различаем раздачу навсегда и бесплатные выходные ---
+# Free weekend — игра временно бесплатна (потом снова платная); раздача —
+# забирается навсегда. Шапка, хештеги и призыв для них должны быть разными.
+# Маркеры ищем подстрочно в заголовке и описании записи ленты (lowercase).
+# «Free to play» сюда НЕ включаем: так пишут и о навсегда бесплатных играх,
+# их лучше считать обычной раздачей.
+FREE_WEEKEND_MARKERS = (
+    "free weekend", "freeweekend", "free week",
+    "временно бесплатн", "бесплатных выходных", "бесплатные выходные",
+)
+
+# Отдельный призыв для бесплатных выходных: «Забрал?» там не к месту —
+# забрать игру нельзя, она после акции снова станет платной.
+CTA_WEEKEND_TEXT = "Играешь на выходных? Плюсни \U0001F44D — так я пойму, что постить чаще."
 
 # --- Отложенная публикация (v5.6) ---
 # Пост уходит в отложку ВК (wall.post с publish_date) и выходит сам в
@@ -715,9 +738,26 @@ def clean_title(raw: str) -> str:
 
 # ============================ Пост ============================
 
+def is_free_weekend(item: dict) -> bool:
+    """v5.12: True, если запись — про временно бесплатную игру (free weekend),
+    а не про раздачу навсегда. Маркеры ищем в заголовке и описании."""
+    text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
+    return any(m in text for m in FREE_WEEKEND_MARKERS)
+
 def build_post(rubric: str, item: dict) -> str:
+    """v5.12: для free weekend — своя шапка «БЕСПЛАТНЫЕ ВЫХОДНЫЕ», свои
+    хештеги и призыв; для обычных раздач всё как раньше."""
     e = EMOJI.get(rubric, "\U0001F381")
-    parts = [f'{e} РАЗДАЧА | {rubric}', "", f"\u25B8 {clean_title(item['title'])}", ""]
+    weekend = is_free_weekend(item)
+    if weekend:
+        header = f"{e} БЕСПЛАТНЫЕ ВЫХОДНЫЕ | {rubric}"
+        cta = CTA_WEEKEND_TEXT
+        tags = "#\u0431\u0435\u0441\u043f\u043b\u0430\u0442\u043d\u044b\u0435\u0432\u044b\u0445\u043e\u0434\u043d\u044b\u0435 #\u0445\u0430\u043b\u044f\u0432\u0430"
+    else:
+        header = f"{e} РАЗДАЧА | {rubric}"
+        cta = CTA_TEXT
+        tags = "#\u0440\u0430\u0437\u0434\u0430\u0447\u0430 #\u0445\u0430\u043b\u044f\u0432\u0430"
+    parts = [header, "", f"\u25B8 {clean_title(item['title'])}", ""]
     if rubric == "PS Plus":
         parts += ["Игры месяца доступны подписчикам PS Plus "
                   "(Essential, Extra и Premium).", ""]
@@ -728,9 +768,9 @@ def build_post(rubric: str, item: dict) -> str:
         parts += [deadline, ""]
     parts.append(item["link"])
     parts.append("")
-    if CTA_TEXT:
-        parts += [CTA_TEXT, ""]
-    parts.append("#\u0440\u0430\u0437\u0434\u0430\u0447\u0430 #\u0445\u0430\u043b\u044f\u0432\u0430")
+    if cta:
+        parts += [cta, ""]
+    parts.append(tags)
     return "\n".join(parts)
 
 def build_deal_post(rubric: str, deal: dict) -> str:
