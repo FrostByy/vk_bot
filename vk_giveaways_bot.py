@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.8 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.11 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -40,6 +40,11 @@ Actions. Запасные ветки публикации (без картинк
 seen.json.bak, новая пишется во временный файл и атомарно заменяет основную.
 В dry-run seen.json не перезаписывается.
 
+Начиная с v5.11: каждый опубликованный пост уходит дублем в Telegram-канал
+(notify_tg.py): с картинкой — sendPhoto по URL (Telegram скачивает сам),
+без картинки — sendMessage. Переменные TG_TOKEN и TG_CHAT_ID; если не заданы,
+дубль тихо пропускается. Сбой Telegram никогда не влияет на публикацию в ВК.
+
 Посты выходят с шагом в сутки: один пост за запуск + запуск дважды в день
 по расписанию (см. cron в vk_giveaways.yml).
 
@@ -54,6 +59,8 @@ seen.json.bak, новая пишется во временный файл и а�
   VK_GROUP_ID    — числовой ID сообщества (например, 123456789)
   VK_USER_TOKEN  — пользовательский токен (загрузка картинок)
   VK_ADMIN_ID    — числовой ID админа (алерты о падении, см. notify_vk.py)
+  TG_TOKEN       — токен Telegram-бота от @BotFather (дубль постов, см. notify_tg.py)
+  TG_CHAT_ID     — @имя_канала или числовой ID канала/чата
 """
 
 import os
@@ -974,6 +981,12 @@ def main():
             else:
                 when = " (запасной веткой, сразу)"
             print(f"[ok] пост #{pid} отправлен{when}: {obj.get('title', '')[:60]}")
+            # --- v5.11: дубль поста в Telegram (сбой не влияет на ВК) ---
+            try:
+                import notify_tg
+                notify_tg.send_post(text, image_url=img_url)
+            except Exception as _tg_e:
+                print(f"[tg] сбой отправки в Telegram (не критично): {_tg_e}")
         except Exception as e:
             print(f"[err] пост не опубликован: {e}")
             print("[info] запись НЕ добавлена в seen.json — "

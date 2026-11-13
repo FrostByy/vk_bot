@@ -40,6 +40,9 @@ jobs:
           VK_ADMIN_ID: ${{ secrets.VK_ADMIN_ID }}
           VK_REFRESH_TOKEN: ${{ secrets.VK_REFRESH_TOKEN }}
           VK_DEVICE_ID: ${{ secrets.VK_DEVICE_ID }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+
         run: python vk_refresh_launcher.py
 
       # Лаунчер сохранил новый refresh-токен? Обновляем им секрет,
