@@ -68,11 +68,19 @@ jobs:
       # healthcheck понимает «бот запускался, но молчит» — точный диагноз.
       # Без always() шаг не выполнится, health.json потеряется, и healthcheck
       # через сутки соврёт «бот не запускался», хотя он падал.
+      #
+      # git add -A + pull --rebase:
+      #  - -A добавляет и seen.json, и health.json, и молча пропускает
+      #    отсутствующие пути (первый прогон после деплоя: health.json
+      #    ещё нет, а без -A git add упадёт на pathspec);
+      #  - pull --rebase --autostash страхует от race condition при
+      #    одновременном ручном и cron-запуске.
       - name: Commit state
         if: always()
         run: |
           git config user.name "giveaways-bot"
           git config user.email "actions@github.com"
-          git add seen.json health.json
+          git add -A
           git diff --cached --quiet || git commit -m "update state [skip ci]"
+          git pull --rebase --autostash
           git push
