@@ -10,7 +10,7 @@ on:
     - cron: '50 12 * * *' # Runs at 12:50 UTC (15:50 MSK)
   workflow_dispatch:
 
-# Разрешаем workflow коммитить seen.json обратно в репозиторий
+# Разрешаем workflow коммитить seen.json / health.json обратно в репозиторий
 permissions:
   contents: write
 
@@ -59,13 +59,20 @@ jobs:
             echo "нового refresh-токена нет — секрет не трогаю"
           fi
 
-      # Бот обновляет seen.json — коммитим его обратно, чтобы
-      # следующий запуск не опубликовал то же самое повторно.
+      # Бот обновляет seen.json и health.json — коммитим их обратно.
       # [skip ci] — чтобы этот коммит не запускал workflow по кругу.
-      - name: Commit seen.json
+      #
+      # if: always() — КРИТИЧНО для health-check (v5.13.3):
+      # если «Run bot» упал, health.json всё равно должен долететь до репо.
+      # update_health() вызывается в начале main(), и по свежему last_run
+      # healthcheck понимает «бот запускался, но молчит» — точный диагноз.
+      # Без always() шаг не выполнится, health.json потеряется, и healthcheck
+      # через сутки соврёт «бот не запускался», хотя он падал.
+      - name: Commit state
+        if: always()
         run: |
           git config user.name "giveaways-bot"
           git config user.email "actions@github.com"
-          git add seen.json
-          git diff --cached --quiet || git commit -m "update seen [skip ci]"
+          git add seen.json health.json
+          git diff --cached --quiet || git commit -m "update state [skip ci]"
           git push

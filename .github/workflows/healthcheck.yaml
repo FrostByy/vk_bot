@@ -1,0 +1,29 @@
+name: Health check
+
+# v5.13.3: раз в день проверяем, что бот жив и что-то публикует.
+# Отдельный workflow — не зависит от vk_giveaways.yaml:
+# если основной упадёт, healthcheck всё равно отработает и алертнёт.
+
+on:
+  schedule:
+    # 0 7 * * * UTC = 10:00 МСК
+    # Запускаем до дневного cron бота (12:23 / 15:50 МСК), чтобы утром
+    # видеть «вчерашний день не отработал», а не ждать до вечера.
+    - cron: "0 7 * * *"
+  workflow_dispatch: {}
+
+jobs:
+  healthcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run healthcheck
+        env:
+          VK_TOKEN: ${{ secrets.VK_TOKEN }}
+          VK_ADMIN_ID: ${{ secrets.VK_ADMIN_ID }}
+        run: python healthcheck.py

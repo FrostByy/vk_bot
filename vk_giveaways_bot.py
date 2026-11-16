@@ -151,6 +151,7 @@ POST_DELAY_SECONDS = 0     # пауза между постами внутри �
 ONLY_FRESH_DAYS = 14       # игнорировать записи старше N дней
 
 SEEN_FILE = "seen.json"
+HEALTH_FILE = "health.json"   # v5.13.3: см. update_health()
 
 # --- Призыв в конце постов раздач (v5.7) ---
 # Пустая строка "" = призыв не добавлять.
@@ -1038,6 +1039,43 @@ def save_seen(seen: set):
 def item_key(item: dict) -> str:
     return item.get("link") or item.get("title", "")
 
+def update_health(post_title: str = None, post_source: str = None):
+    """v5.13.3: обновляет health.json для health-check.py.
+
+    last_run обновляется при каждом боевом запуске main() — по нему
+    healthcheck понимает, что бот вообще не запускается (сломан cron /
+    workflow / токены).
+
+    last_post обновляется ТОЛЬКО после успешного поста (вызов с аргументами
+    из main()) — по нему healthcheck понимает, что бот запускается, но
+    молчит (сломались ленты / seen.json / фильтры).
+
+    Атомарная запись через tmp + os.replace — как у seen.json, чтобы
+    health.json не остался наполовину записанным. Ошибки не критичны:
+    без health.json healthcheck будет молчать (safe failure mode), но
+    бот продолжит работать. В dry-run не вызывается."""
+    try:
+        now = datetime.now(ZoneInfo(SCHEDULE_TZ)).isoformat(timespec="seconds")
+        data = dict()
+        if os.path.exists(HEALTH_FILE):
+            try:
+                with open(HEALTH_FILE, encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = dict()  # повреждён — пересоздадим
+        data["last_run"] = now
+        if post_title is not None:
+            data["last_post"] = now
+            data["last_post_title"] = post_title
+            if post_source:
+                data["last_post_source"] = post_source
+        tmp = HEALTH_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, HEALTH_FILE)
+    except Exception as e:
+        print(f"[warn] health.json не обновлён: {e}")
+
 
 # ============================ main ============================
 
@@ -1053,6 +1091,11 @@ def main():
             print("[warn] VK_TOKEN/VK_GROUP_ID не заданы — включаю dry-run "
                   "(посты только в консоль, публикация не выполняется)")
         dry_run = True
+
+    # v5.13.3: отмечаем запуск в health.json — health-check по этому полю
+    # видит, что cron/workflow жив, даже если новых постов нет.
+    if not dry_run:
+        update_health()
 
     # dry-run не трогает seen.json: восстановление после повреждения
     # откладываем до боевого прогона (v5.8)
@@ -1240,6 +1283,9 @@ def main():
             if in_schedule and sched_key:
                 seen.add(sched_key)  # слот на сегодня занят отложенным постом
             save_seen(seen)
+            # v5.13.3: фиксируем успешный пост в health.json — health-check
+            # увидит, что бот не просто запускается, но и публикует.
+            update_health(post_title=obj.get("title", ""), post_source=rubric)
             if in_schedule:
                 when = f" (выйдет {pub_slot.strftime('%d.%m %H:%M')} МСК)"
             else:
