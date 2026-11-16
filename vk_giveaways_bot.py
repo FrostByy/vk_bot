@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.6 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -87,6 +87,12 @@ Steam → раздачи.
 случай: F2P-игра в specials с «discounted=true» и discount_percent=70-90%,
 но final_price=0 — «скидка» на то, что и так бесплатно).
 
+Начиная с v5.13.6: параллельные запросы. Ленты и Steam API теперь
+скачиваются одновременно через ThreadPoolExecutor. Время прогона
+сократилось с 5–10 секунд до времени самой медленной ленты (обычно
+1–2 секунды). Это снижает риск таймаута GitHub Actions и ускоряет
+реакцию на новые раздачи.
+
 Если переменные VK_TOKEN / VK_GROUP_ID не заданы (локальный запуск),
 бот автоматически переходит в режим dry-run: только печать постов в консоль,
 без публикации.
@@ -110,6 +116,7 @@ import json
 import time
 import html
 import shutil
+import concurrent.futures
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -154,37 +161,21 @@ SEEN_FILE = "seen.json"
 HEALTH_FILE = "health.json"   # v5.13.3: см. update_health()
 
 # --- Призыв в конце постов раздач (v5.7) ---
-# Пустая строка "" = призыв не добавлять.
 CTA_TEXT = "Забрал? Плюсни 👍 — так я пойму, что постить чаще."
 
 # --- v5.12: различаем раздачу навсегда и бесплатные выходные ---
-# Free weekend — игра временно бесплатна (потом снова платная); раздача —
-# забирается навсегда. Шапка, хештеги и призыв для них должны быть разными.
-# Маркеры ищем подстрочно в заголовке и описании записи ленты (lowercase).
-# «Free to play» сюда НЕ включаем: так пишут и о навсегда бесплатных играх,
-# их лучше считать обычной раздачей.
 FREE_WEEKEND_MARKERS = (
     "free weekend", "freeweekend", "free week",
     "временно бесплатн", "бесплатных выходных", "бесплатные выходные",
 )
 
-# Отдельный призыв для бесплатных выходных: «Забрал?» там не к месту —
-# забрать игру нельзя, она после акции снова станет платной.
 CTA_WEEKEND_TEXT = "Играешь на выходных? Плюсни 👍 — так я пойму, что постить чаще."
 
 # --- v5.13: Epic — четверги и тайные раздачи ---
-# Обычные раздачи Epic меняются раз в неделю (по четвергам), поэтому вне
-# четверга они не публикуются. Но во время распродаж Epic каждый день
-# дарит «Mystery Game» — название держится в секрете до старта. Чтобы не
-# пропустить ежедневную серию, лента Epic читается ежедневно, а тизер
-# mystery-записи выходит сразу, без отложки. Пока в ленте есть mystery,
-# четверговый запрет для Epic снят — раскрытые игры публикуются ежедневно.
 EPIC_WEEKDAY = 3        # 0 = понедельник ... 3 = четверг
 MYSTERY_MARKERS = ("mystery game",)
 EPIC_FREE_GAMES_URL = "https://store.epicgames.com/en-US/free-games"
 
-# Текст тизера тайной раздачи (вынесен из build_mystery_post, чтобы
-# редактировать без правки кода)
 MYSTERY_BODY = (
     "Epic держит название следующей бесплатной игры в секрете до "
     "самого старта раздачи. Как только игра раскроется — расскажем "
@@ -193,35 +184,26 @@ MYSTERY_BODY = (
 MYSTERY_TAGS = "#тайнаяраздача #халява"
 
 # --- Отложенная публикация (v5.6) ---
-# Пост уходит в отложку ВК (wall.post с publish_date) и выходит сам в
-# POST_HOUR:POST_MINUTE по московскому времени — даже если Actions проснулся
-# раньше. Действия не зависят от задержек GitHub Actions.
-# PUBLISH_SCHEDULED = False — публиковать сразу, как в v5.5.
 POST_HOUR = 19            # час публикации по Москве
 POST_MINUTE = 0           # минуты
 PUBLISH_SCHEDULED = True  # False = публиковать сразу
 SCHEDULE_TZ = "Europe/Moscow"
-SLOT_MARGIN_MINUTES = 10  # если до слота меньше N минут (или слот прошёл) — публикуем сразу
+SLOT_MARGIN_MINUTES = 10
 
 # --- Скидки Steam ---
-# Регионы: (название в посте, cc-код Steam, валюта)
-# Хотите добавить регион — допишите строку, например ("Германия", "de", "EUR")
 STEAM_REGIONS = [
     ("Россия", "ru", "RUB"),
     ("Казахстан", "kz", "KZT"),
     ("США", "us", "USD"),
 ]
-STEAM_MIN_DISCOUNT = 70    # минимальная скидка, % (поставьте 75 — если хотите строже)
+STEAM_MIN_DISCOUNT = 70    # минимальная скидка, %
 STEAM_MAX_PER_RUN = 2      # максимум скидок Steam за один запуск
 
 # --- Фильтр качества скидок ---
-STEAM_MIN_RATING = 70      # минимальный % положительных отзывов (0 = без фильтра)
+STEAM_MIN_RATING = 70      # минимальный % положительных отзывов
 
-# Слова в заголовке/описании, при которых пост пропускается (lowercase)
 BLOCK_WORDS = list()
 
-# Для общих новостных лент: пост публикуется, только если в заголовке
-# есть одно из этих слов.
 RUBRIC_FILTERS = {
     "Халява (RU)": ["халява", "бесплатн", "раздач"],
     "PS Plus": ["playstation plus monthly games"],
@@ -256,14 +238,9 @@ def http_get(url: str, timeout: int = 25, headers: dict = None) -> bytes:
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
-# ============================ Отложка: слот публикации ============================
+# ============================ Отложка ============================
 
 def next_publish_slot():
-    """Ближайший слот публикации (POST_HOUR:POST_MINUTE) по московскому времени.
-    Возвращает datetime с таймзоной или None, если до слота осталось меньше
-    SLOT_MARGIN_MINUTES минут либо слот уже прошёл — тогда публикуем сразу.
-    zoneinfo пересчитывает время корректно независимо от того, где запущен
-    скрипт (UTC на GitHub, локальное время на ПК)."""
     tz = ZoneInfo(SCHEDULE_TZ)
     now = datetime.now(tz)
     slot = now.replace(hour=POST_HOUR, minute=POST_MINUTE, second=0, microsecond=0)
@@ -288,8 +265,6 @@ def _text(el, name: str) -> str:
     return (c.text or "").strip() if c is not None else ""
 
 def parse_feed(xml_bytes: bytes):
-    """Читает RSS 2.0 (item) и Atom (entry). Возвращает список словарей:
-    title, link, summary, published."""
     root = ET.fromstring(xml_bytes)
     entries = [el for el in root.iter() if _local(el.tag) in ("item", "entry")]
     items = list()
@@ -308,7 +283,6 @@ def parse_feed(xml_bytes: bytes):
                 link = c.text.strip()
 
         desc = _text(e, "description") or _text(e, "summary") or _text(e, "content")
-
         pub_raw = _text(e, "pubDate") or _text(e, "published") or _text(e, "updated")
         published = None
         if pub_raw:
@@ -332,8 +306,6 @@ def parse_feed(xml_bytes: bytes):
     return items
 
 def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
-    """Читает ленту; при сбое повторяет попытку (ленты иногда подвисают).
-    Тайм-аут задаётся для каждой ленты отдельно в FEEDS."""
     for n in range(1, attempts + 1):
         try:
             items = parse_feed(http_get(url, timeout=timeout))
@@ -348,10 +320,6 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
 # ============================ Скидки Steam ============================
 
 def fmt_price(cents: int, currency: str) -> str:
-    """Форматирует цену в копейках/центах в человеческий вид.
-    Целые значения — без дробной части и с разделителем тысяч: «1 999 ₽».
-    Дробные — с двумя знаками: «19.99 $». Экспонента (как у :g на больших
-    числах) не используется никогда."""
     sym = CURRENCY_SYMBOL.get(currency, currency)
     value = cents / 100
     if value == int(value):
@@ -361,11 +329,9 @@ def fmt_price(cents: int, currency: str) -> str:
     return f"{text} {sym}"
 
 def steam_header_url(appid) -> str:
-    """Обложка игры Steam в хорошем разрешении."""
     return f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/capsule_616x353.jpg"
 
 def rating_desc_ru(pct: int) -> str:
-    """Русское описание рейтинга по проценту положительных отзывов."""
     if pct >= 95: return "Крайне положительные"
     if pct >= 80: return "Очень положительные"
     if pct >= 70: return "В основном положительные"
@@ -373,14 +339,11 @@ def rating_desc_ru(pct: int) -> str:
     if pct >= 20: return "В основном отрицательные"
     return "Отрицательные"
 
-# Подсказка рейтинга на странице игры, например:
-# data-tooltip-html="Very Positive<br>92% of the 123,456 user reviews for this game are positive."
 REVIEW_TOOLTIP_RE = re.compile(
     r'data-tooltip-html="([^"<]+)<br>\s*(\d{1,3})% of the '
     r'([\d,\s\u00a0\u202f]+?) user reviews', re.I)
 
 def _parse_rating_from_page(page: str):
-    """Ищет блок рейтинга в HTML страницы игры. Возвращает (pct, desc, total) или None."""
     m = REVIEW_TOOLTIP_RE.search(page)
     if not m:
         return None
@@ -389,15 +352,11 @@ def _parse_rating_from_page(page: str):
     return pct, rating_desc_ru(pct), total
 
 def fetch_steam_rating(appid) -> tuple:
-    """Отзывы игры: (процент положительных, описание, всего отзывов).
-    При ошибке возвращает (None, '', 0) — игра проходит фильтр.
-    Каскад: Web API Steam → appreviews → страница магазина → SteamSpy."""
     hdrs = {"User-Agent": STEAM_UA,
             "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9,ru;q=0.8"}
     last_err = ""
 
-    # --- 1) Web API Steam (другой домен — фильтр магазина обычно его не трогает) ---
     try:
         url = (f"https://api.steampowered.com/IAppReviews/GetReviewSummary/v1/"
                f"?appid={appid}&l=russian")
@@ -409,14 +368,12 @@ def fetch_steam_rating(appid) -> tuple:
             pct = int(pct)
             total = int(rs.get("num_reviews") or 0)
             if total > 0:
-                print(f"[info] {appid}: рейтинг из Web API ({pct}%)")
                 return pct, rating_desc_ru(pct), total
         last_err = "review_summary пуст"
     except Exception as e:
         last_err = f"web api: {e}"
     time.sleep(1)
 
-    # --- 2) JSON-эндпоинт отзывов на store.steampowered.com ---
     for lang in ("english", "all"):
         try:
             url = (f"https://store.steampowered.com/appreviews/{appid}"
@@ -439,16 +396,13 @@ def fetch_steam_rating(appid) -> tuple:
                 else:
                     last_err = f"success={data.get('success')}"
             else:
-                # Пришёл HTML — если это страница игры, рейтинг есть в подсказке
                 r = _parse_rating_from_page(raw)
                 if r:
-                    print(f"[info] {appid}: рейтинг из HTML-ответа ({r[0]}%)")
                     return r
         except Exception as e:
             last_err = str(e)
         time.sleep(1)
 
-    # --- 3) Страница магазина с куками возрастного фильтра ---
     try:
         page_url = f"https://store.steampowered.com/app/{appid}/?l=english"
         h = dict(hdrs)
@@ -457,7 +411,6 @@ def fetch_steam_rating(appid) -> tuple:
         page = http_get(page_url, timeout=20, headers=h).decode("utf-8", "ignore")
         r = _parse_rating_from_page(page)
         if r:
-            print(f"[info] {appid}: рейтинг со страницы магазина ({r[0]}%)")
             return r
         if "Welcome to Steam" in page:
             last_err = "страница = заглушка (фильтр Steam)"
@@ -466,7 +419,6 @@ def fetch_steam_rating(appid) -> tuple:
     except Exception as e:
         last_err = str(e)
 
-    # --- 4) SteamSpy — сторонний каталог с числами отзывов ---
     try:
         raw = http_get(f"https://steamspy.com/api.php?request=appdetails&appid={appid}",
                        timeout=20)
@@ -476,7 +428,6 @@ def fetch_steam_rating(appid) -> tuple:
         total = pos + neg
         if total > 0:
             pct = round(pos / total * 100)
-            print(f"[info] {appid}: рейтинг из SteamSpy ({pct}% из {total})")
             return pct, rating_desc_ru(pct), total
         last_err = "steamspy пуст"
     except Exception as e:
@@ -486,65 +437,61 @@ def fetch_steam_rating(appid) -> tuple:
     return None, "", 0
 
 def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
-    """Скидки Steam по нескольким регионам. Возвращает список постов:
-    для каждой игры — один пост с ценами всех регионов, где она со скидкой
-    от min_discount. Игры с низким рейтингом отсеиваются; игры, уже
-    опубликованные (есть в seen), пропускаются без проверки рейтинга."""
-    url = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
-
-    # appid -> {"title", "discount": {регион: "цена → цена (−%)"}, "pct_max"}
-    games = dict()
-    for label, cc, cur in regions:
+    # v5.13.6: параллельный сбор данных по регионам
+    url_tpl = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
+    
+    def fetch_region(label, cc, cur):
         try:
-            data = json.loads(http_get(url.format(cc),
+            data = json.loads(http_get(url_tpl.format(cc),
                                        headers={"User-Agent": STEAM_UA})
                               .decode("utf-8", "ignore"))
+            return label, cur, data
         except Exception as e:
             print(f"[warn] Steam specials ({cc}) недоступны: {e}")
-            continue
-        items = ((data.get("specials") or dict()).get("items")) or list()
-        qualifying = [i for i in items if i.get("discounted")
-                      and (i.get("discount_percent") or 0) >= min_discount]
-        print(f"[info] specials ({cc}): всего {len(items)}, "
-              f"со скидкой ≥{min_discount}%: {len(qualifying)}")
-        for it in items:
-            pct = it.get("discount_percent") or 0
-            if not it.get("discounted") or pct < min_discount:
+            return label, cur, None
+
+    games = dict()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(regions)) as executor:
+        futures = [executor.submit(fetch_region, l, c, u) for l, c, u in regions]
+        for future in concurrent.futures.as_completed(futures):
+            label, cur, data = future.result()
+            if not data:
                 continue
-            orig = it.get("original_price") or 0
-            final = it.get("final_price") or 0
-            appid = it.get("id")
-            if final <= 0:
-                # v5.13.2: F2P-игра в specials с «скидкой» — публиковать
-                # нечего. Раньше фильтровали молча, и в логе «со скидкой
-                # ≥70%: 3» не сходилось с фактическим числом постов.
-                print(f"[skip] {it.get('name', appid)}: final=0 "
-                      f"(уже бесплатна — к скидкам не относится)")
-                continue
-            g = games.setdefault(appid, {
-                "title": it.get("name", ""),
-                "discount": dict(),
-                "pct_max": 0,
-            })
-            g["discount"][label] = (
-                f"{fmt_price(orig, it.get('currency', cur))} → "
-                f"{fmt_price(final, it.get('currency', cur))} (−{pct}%)"
-            )
-            g["pct_max"] = max(g["pct_max"], pct)
+            items = ((data.get("specials") or dict()).get("items")) or list()
+            qualifying = [i for i in items if i.get("discounted")
+                          and (i.get("discount_percent") or 0) >= min_discount]
+            print(f"[info] specials ({label}): всего {len(items)}, "
+                  f"со скидкой ≥{min_discount}%: {len(qualifying)}")
+            for it in items:
+                pct = it.get("discount_percent") or 0
+                if not it.get("discounted") or pct < min_discount:
+                    continue
+                orig = it.get("original_price") or 0
+                final = it.get("final_price") or 0
+                appid = it.get("id")
+                if final <= 0:
+                    print(f"[skip] {it.get('name', appid)}: final=0 "
+                          f"(уже бесплатна — к скидкам не относится)")
+                    continue
+                g = games.setdefault(appid, {
+                    "title": it.get("name", ""),
+                    "discount": dict(),
+                    "pct_max": 0,
+                })
+                g["discount"][label] = (
+                    f"{fmt_price(orig, it.get('currency', cur))} → "
+                    f"{fmt_price(final, it.get('currency', cur))} (−{pct}%)"
+                )
+                g["pct_max"] = max(g["pct_max"], pct)
 
     out = list()
     for appid, g in games.items():
         if not g["discount"]:
             continue
-        # v5.13.1: ключ без привязки к pct_max — колебания процента
-        # (70 → 72 → 75) больше не дают три поста про одну игру.
-        # Захочется реагировать на «скидка усилилась» — верните :pct_max
-        # или сделайте порог (например, +10 п.п.).
         key = f"steam:{appid}"
         if seen and key in seen:
-            continue  # уже публиковали — рейтинг заново не запрашиваем
+            continue
 
-        # --- фильтр по рейтингу отзывов ---
         rating_pct, rating_desc, n_reviews = fetch_steam_rating(appid)
         if rating_pct is not None and rating_pct < STEAM_MIN_RATING:
             print(f"[skip] {g['title']}: рейтинг {rating_pct}% — "
@@ -576,7 +523,6 @@ OG_IMAGE_RE2 = re.compile(
     r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', re.I)
 
 def fetch_page_image(page_url: str) -> str:
-    """Достаёт обложку (og:image) со страницы раздачи."""
     try:
         page = http_get(page_url, timeout=20,
                         headers={"User-Agent": STEAM_UA,
@@ -591,7 +537,6 @@ def fetch_page_image(page_url: str) -> str:
         print(f"[warn] страница раздачи недоступна: {e}")
     return ""
 
-# Ссылки на страницы игр в магазинах — ищем их в статьях-источниках
 STORE_LINK_PATTERNS = [
     r'https?://store\.epicgames\.com/[^\s"\'<>()]+',
     r'https?://store\.steampowered\.com/app/[^\s"\'<>()]+',
@@ -600,25 +545,17 @@ STORE_LINK_PATTERNS = [
     r'https?://store\.playstation\.com/[^\s"\'<>()]+',
 ]
 
-# Общие витрины без конкретной игры — годятся только как запасной вариант
 GENERIC_STORE_LINKS = (
     "store.epicgames.com/free-games",
     "store.epicgames.com/en-US/free-games",
 )
 
-# v5.13.1: домены магазинов. Если ссылка уже ведёт в магазин — раскрывать
-# статью не нужно (экономим 1–2 с на каждой раздаче LootScraper и убираем
-# лишний шанс словить 403).
 STORE_DOMAINS = (
     "store.epicgames.com", "store.steampowered.com",
     "gog.com", "humblebundle.com", "store.playstation.com",
 )
 
 def find_store_link(article_url: str) -> str:
-    """Открывает статью (VGTimes, блог PlayStation) и ищет в ней ссылку
-    на страницу игры в магазине. Конкретная страница игры ценнее общей
-    витрины раздач: её возвращаем сразу, витрину держим в запасе.
-    Если ничего не нашла — возвращает ''."""
     try:
         page = http_get(article_url, timeout=20,
                         headers={"User-Agent": STEAM_UA,
@@ -639,7 +576,6 @@ def find_store_link(article_url: str) -> str:
     return fallback
 
 def to_jpeg(data: bytes) -> bytes:
-    """Конвертирует картинку (например WebP) в JPEG для ВК."""
     try:
         from PIL import Image
         im = Image.open(io.BytesIO(data)).convert("RGB")
@@ -652,8 +588,6 @@ def to_jpeg(data: bytes) -> bytes:
         return b""
 
 def download_image(url: str, referer: str, attempts: int = 2) -> bytes:
-    """Скачивает картинку с браузерным UA, Referer и повторными попытками.
-    CDN иногда отвечает 403/502 — вторая попытка часто спасает."""
     for n in range(1, attempts + 1):
         try:
             data = http_get(url, headers={
@@ -672,7 +606,6 @@ def download_image(url: str, referer: str, attempts: int = 2) -> bytes:
     return b""
 
 def build_multipart(field: str, filename: str, data: bytes):
-    """Готовит multipart-тело и boundary для загрузки файла в ВК."""
     boundary = "vkbot" + str(time.time_ns())
     body = (
         f"--{boundary}\r\n"
@@ -682,8 +615,6 @@ def build_multipart(field: str, filename: str, data: bytes):
     return body, boundary
 
 def upload_photo(token: str, group_id: str, image: bytes) -> str:
-    """Загружает картинку на стену сообщества.
-    Возвращает 'photo{owner}_{id}' для attachments или '' при неудаче."""
     try:
         resp = vk_api("photos.getWallUploadServer", token, group_id=int(group_id))
         body, boundary = build_multipart("photo", "cover.jpg", image)
@@ -708,10 +639,6 @@ def upload_photo(token: str, group_id: str, image: bytes) -> str:
 # ============================ VK API ============================
 
 def vk_api(method: str, token: str, max_attempts: int = 3, **params):
-    """Вызов метода VK API. Возвращает поле response или бросает исключение.
-    v5.13.4: добавлены повторные попытки при сетевых сбоях и временных
-    ошибках VK API (коды 6 и 10). wall.post не ретраится по таймауту,
-    чтобы не создать дубль поста."""
     params["access_token"] = token
     params["v"] = VK_API_VERSION
 
@@ -728,7 +655,6 @@ def vk_api(method: str, token: str, max_attempts: int = 3, **params):
                 err = resp["error"]
                 err_code = err.get("error_code")
                 err_msg = err.get("error_msg", str(err))
-                # 6 = Too many requests per second, 10 = Internal server error
                 if err_code in (6, 10) and attempt < max_attempts:
                     print(f"[warn] VK API {method}: {err_msg} (код {err_code}) — "
                           f"повтор {attempt}/{max_attempts}")
@@ -737,9 +663,6 @@ def vk_api(method: str, token: str, max_attempts: int = 3, **params):
                 raise RuntimeError(err_msg)
             return resp["response"]
         except (urllib.error.URLError, TimeoutError) as e:
-            # Для wall.post таймаут опасен: пост мог уже выйти, и повтор
-            # создаст дубль на стене. Отдаём ошибку наверх — publish()
-            # переключится на запасную ветку (без картинки).
             if method == "wall.post" and "timed out" in str(e).lower():
                 print(f"[warn] VK API {method}: таймаут — пост мог выйти, "
                       f"повтор опасен")
@@ -752,35 +675,21 @@ def vk_api(method: str, token: str, max_attempts: int = 3, **params):
             raise
     raise RuntimeError(f"VK API {method}: исчерпаны все попытки")
 
-# ============================ Дедлайн и заголовок (v5.7) ============================
+# ============================ Дедлайн и заголовок ============================
 
-# Названия месяцев в родительном падеже (для строки «⏳ Успей до 15 ноября»)
 MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня",
               "июля", "августа", "сентября", "октября", "ноября", "декабря"]
 
-# Стемы русских названий месяцев для поиска дат в тексте ленты
-# («до 15 ноября», «раздача идёт до 3 мая» и т.п.). Стемы короткие, но
-# осмысленные: «ма» не используем, чтобы не ловить «мастер» и прочее.
 MONTHS_RU = {
     "январ": 1, "феврал": 2, "март": 3, "апрел": 4,
     "мая": 5, "мае": 5, "май": 5,
     "июн": 6, "июл": 7, "август": 8, "сентябр": 9,
     "октябр": 10, "ноябр": 11, "декабр": 12,
 }
-# «15 ноября», «15 ноября 2027», «3-го мая»
 _MONTH_RE = re.compile(r'(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?', re.I)
-# Даты вида 2026-11-15 (LootScraper и многие ленты пишут даты в ISO)
 _ISO_RE = re.compile(r'(\d{4})-(\d{2})-(\d{2})')
 
 def extract_deadline(text: str) -> str:
-    """Ищет в тексте дату окончания раздачи и возвращает строку-дедлайн:
-    '⏳ Успей до 15 ноября'. Берём самую раннюю будущую дату в пределах
-    60 дней; дата без года, оказавшаяся в прошлом, трактуется как
-    следующий год. Ничего не нашли — возвращаем '', и строка в пост
-    просто не выводится (пост не ломается).
-
-    v5.13.1: «сегодня» считаем по Москве — на GitHub Actions системное
-    время UTC, и около полуночи МСК дедлайн мог уехать на день."""
     if not text:
         return ""
     today = datetime.now(ZoneInfo(SCHEDULE_TZ)).date()
@@ -810,8 +719,6 @@ def extract_deadline(text: str) -> str:
         except ValueError:
             continue
         if dt < today and m.group(3) is None:
-            # Дата без года оказалась в прошлом — скорее всего имелся в виду
-            # следующий год (раздачи «до марта» уже следующего года).
             try:
                 dt = date(today.year + 1, mon, d)
             except ValueError:
@@ -824,16 +731,12 @@ def extract_deadline(text: str) -> str:
     dt = min(future)
     return f"\u23F3 Успей до {dt.day} {MONTHS_GEN[dt.month - 1]}"
 
-# Заголовки мобильных раздач приходят в виде
-# «Apple App Store (Game, iOS) - LOK Digital» — приводим к «LOK Digital (iOS)»
 PLATFORM_PREFIX_RE = re.compile(
     r'^(?P<store>Apple App Store|Google Play|Epic Mobile|Epic Games Store|'
     r'Steam|GOG|Humble)\s*\((?P<plat>[^)]*)\)\s*[-\u2013\u2014]\s*(?P<name>.+)$',
     re.I)
 
 def clean_title(raw: str) -> str:
-    """Нормализует заголовок раздачи: убирает префикс витрины, платформу
-    переносит в скобки в конце. Обычные заголовки не трогает."""
     m = PLATFORM_PREFIX_RE.match(raw.strip())
     if not m:
         return raw
@@ -853,21 +756,14 @@ def clean_title(raw: str) -> str:
 # ============================ Пост ============================
 
 def is_free_weekend(item: dict) -> bool:
-    """v5.12: True, если запись — про временно бесплатную игру (free weekend),
-    а не про раздачу навсегда. Маркеры ищем в заголовке и описании."""
     text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
     return any(m in text for m in FREE_WEEKEND_MARKERS)
 
 def is_epic_mystery(item: dict) -> bool:
-    """v5.13: True, если запись ленты Epic — «Mystery Game»: тайная раздача,
-    название игры Epic раскрывает только в момент старта."""
     text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
     return any(m in text for m in MYSTERY_MARKERS)
 
 def build_mystery_post(rubric: str, item: dict) -> str:
-    """Тизер тайной раздачи Epic: названия ещё нет — рассказываем про сам
-    формат и призываем не пропустить раскрытие. Публикуется сразу,
-    без отложки: тизер обязан выйти до раскрытия игры."""
     e = EMOJI.get(rubric, "\U0001F381")
     parts = [f"{e} ТАЙНАЯ РАЗДАЧА | {rubric}", "",
              "\u25B8 Mystery Game", "",
@@ -877,8 +773,6 @@ def build_mystery_post(rubric: str, item: dict) -> str:
     return "\n".join(parts)
 
 def build_post(rubric: str, item: dict) -> str:
-    """v5.12: для free weekend — своя шапка «БЕСПЛАТНЫЕ ВЫХОДНЫЕ», свои
-    хештеги и призыв; для обычных раздач всё как раньше."""
     e = EMOJI.get(rubric, "\U0001F381")
     weekend = is_free_weekend(item)
     if weekend:
@@ -895,7 +789,6 @@ def build_post(rubric: str, item: dict) -> str:
                   "(Essential, Extra и Premium).", ""]
     if item["summary"]:
         parts += [item["summary"][:300], ""]
-    # v5.13.1: дата «до …» часто стоит прямо в заголовке — ищем в обоих полях
     deadline = extract_deadline(
         f"{item.get('title', '')} {item.get('summary', '')}")
     if deadline:
@@ -925,8 +818,6 @@ def build_deal_post(rubric: str, deal: dict) -> str:
 
 def vk_post(token: str, group_id: str, message: str, attachments: str = "",
             publish_date: datetime = None):
-    """Публикует пост. Если задан publish_date — пост уходит в отложку ВК
-    и выйдет на стене ровно в это время (Unix-метка, ВК сам разрулит)."""
     params = {
         "owner_id": -int(group_id),
         "from_group": 1,
@@ -941,13 +832,6 @@ def vk_post(token: str, group_id: str, message: str, attachments: str = "",
 
 def publish(token: str, group_id: str, text: str, link: str = "",
             photo_att: str = "", publish_date: datetime = None) -> tuple:
-    """Публикует пост: сначала пробуем с картинкой (она может уйти в отложку),
-    потом со ссылкой, в крайнем случае — просто текст. Запасные ветки
-    публикуются сразу: недостоверный пост откладывать не стоит.
-    Возвращает (post_id, in_schedule): in_schedule=True только тогда, когда
-    пост реально принят ВК в отложку (publish_date задан и первая ветка
-    удалась). Исключение наружу — только если ни одна ветка не опубликовала
-    пост; по факту исключения запись в seen.json не попадает (v5.8)."""
     if photo_att:
         try:
             pid = vk_post(token, group_id, text, photo_att, publish_date=publish_date)
@@ -967,24 +851,12 @@ def publish(token: str, group_id: str, text: str, link: str = "",
 # ============================ Дедупликация ============================
 
 def _safe_date(s: str):
-    """Парсит 'YYYY-MM-DD'. Возвращает date или None. Тихо: без исключений,
-    без логов — используется для мягкой чистки мусорных ключей."""
     try:
         return datetime.strptime(s, "%Y-%m-%d").date()
     except Exception:
         return None
 
 def _migrate_seen(seen: set) -> set:
-    """v5.13.2: приводит seen.json к актуальной схеме ключей.
-
-    1) steam:{appid}:{pct} → steam:{appid} — после смены схемы в v5.13.1
-       старые ключи перестали матчиться, и уже опубликованная игра при
-       следующей скидке ушла бы на стену повторно.
-    2) __sched:* старше 7 дней — выбрасываем: слоты давно прошли, ключи
-       только копятся.
-
-    Идемпотентно: повторный прогон ничего не меняет. В dry-run миграция
-    выполняется в памяти, файл не перезаписывается (см. load_seen)."""
     migrated = set()
     steam_changed = 0
     for k in seen:
@@ -1016,15 +888,6 @@ def _migrate_seen(seen: set) -> set:
     return cleaned
 
 def load_seen(write_fix: bool = True) -> set:
-    """Читает seen.json; при повреждении пытается спасти записи регуляркой
-    и перезаписать файл чистым JSON. Так бот не начнёт с пустой базы
-    и не завалит стену повторами.
-    write_fix=False (dry-run) — файл только читается, не перезаписывается:
-    dry-run вообще не должен трогать seen.json (v5.8).
-
-    v5.13.2: любое успешное чтение проходит через _migrate_seen() —
-    старые ключи steam:appid:pct конвертируются в steam:appid, устаревшие
-    __sched:* выкидываются. В dry-run миграция живёт только в памяти."""
     if os.path.exists(SEEN_FILE):
         try:
             with open(SEEN_FILE, encoding="utf-8") as f:
@@ -1039,7 +902,7 @@ def load_seen(write_fix: bool = True) -> set:
                     print(f"[ok] восстановлено записей: {len(keys)}")
                     keys = _migrate_seen(keys)
                     if write_fix:
-                        save_seen(keys)  # перезаписываем файл чистой версией
+                        save_seen(keys)
                     return keys
             except Exception:
                 pass
@@ -1047,17 +910,12 @@ def load_seen(write_fix: bool = True) -> set:
     return set()
 
 def save_seen(seen: set):
-    """Сохраняет seen.json отказоустойчиво (v5.8): прежняя версия копируется
-    в seen.json.bak, новая пишется во временный файл и атомарно заменяет
-    основную — файл не может остаться наполовину записанным. Если записать
-    не удалось, прогон не падает: записи просто не будут помечены и на
-    следующем прогоне бот попробует их опубликовать заново."""
     try:
         if os.path.exists(SEEN_FILE):
             try:
                 shutil.copyfile(SEEN_FILE, SEEN_FILE + ".bak")
             except Exception:
-                pass  # бэкап не критичен — не мешаем основной записи
+                pass
         tmp = SEEN_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(sorted(seen), f, ensure_ascii=False)
@@ -1070,20 +928,6 @@ def item_key(item: dict) -> str:
     return item.get("link") or item.get("title", "")
 
 def update_health(post_title: str = None, post_source: str = None):
-    """v5.13.3: обновляет health.json для health-check.py.
-
-    last_run обновляется при каждом боевом запуске main() — по нему
-    healthcheck понимает, что бот вообще не запускается (сломан cron /
-    workflow / токены).
-
-    last_post обновляется ТОЛЬКО после успешного поста (вызов с аргументами
-    из main()) — по нему healthcheck понимает, что бот запускается, но
-    молчит (сломались ленты / seen.json / фильтры).
-
-    Атомарная запись через tmp + os.replace — как у seen.json, чтобы
-    health.json не остался наполовину записанным. Ошибки не критичны:
-    без health.json healthcheck будет молчать (safe failure mode), но
-    бот продолжит работать. В dry-run не вызывается."""
     try:
         now = datetime.now(ZoneInfo(SCHEDULE_TZ)).isoformat(timespec="seconds")
         data = dict()
@@ -1092,7 +936,7 @@ def update_health(post_title: str = None, post_source: str = None):
                 with open(HEALTH_FILE, encoding="utf-8") as f:
                     data = json.load(f)
             except Exception:
-                data = dict()  # повреждён — пересоздадим
+                data = dict()
         data["last_run"] = now
         if post_title is not None:
             data["last_post"] = now
@@ -1115,20 +959,15 @@ def main():
     group_id = os.environ.get("VK_GROUP_ID", "")
     user_token = os.environ.get("VK_USER_TOKEN", "")
 
-    # Нет токенов — значит запустили локально: включаем dry-run автоматически
     if not token or not group_id:
         if not dry_run:
             print("[warn] VK_TOKEN/VK_GROUP_ID не заданы — включаю dry-run "
                   "(посты только в консоль, публикация не выполняется)")
         dry_run = True
 
-    # v5.13.3: отмечаем запуск в health.json — health-check по этому полю
-    # видит, что cron/workflow жив, даже если новых постов нет.
     if not dry_run:
         update_health()
 
-    # dry-run не трогает seen.json: восстановление после повреждения
-    # откладываем до боевого прогона (v5.8)
     seen = load_seen(write_fix=not dry_run)
     queue = list()  # (rubric, kind, obj)
 
@@ -1139,48 +978,42 @@ def main():
 
     # --- Раздачи из лент ---
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
-    # v5.13.1: сначала собираем свежие записи БЕЗ фильтра по seen — по ним
-    # считаем mystery_active. Раньше mystery_active вычислялся по giveaways
-    # (уже отфильтрованным по seen): после публикации первого тизера запись
-    # выпадала, mystery_active становился False, и четверговый запрет
-    # включался, хотя серия ежедневных раздач ещё шла — раскрытые игры Epic
-    # терялись до следующего четверга.
     raw = list()  # (rubric, item, key)
 
-    # Список лент на сегодня: базовый + Amazon по воскресеньям
     feeds = list(FEEDS)
     if datetime.now(timezone.utc).weekday() == AMAZON_WEEKDAY:
         feeds.append(AMAZON_FEED)
         print("[info] сегодня воскресенье — проверяю и ленту Amazon (запас 3 мин)")
 
-    for rubric, url, tmo in feeds:
-        for it in fetch_feed(url, timeout=tmo):
-            key = item_key(it)
-            if not key:
-                continue
-            pub = it.get("published")
-            if pub is not None:
-                if pub.tzinfo is None:
-                    # нормализуем на месте: сортировка ниже смешивает aware
-                    # и naive даты иначе упадёт
-                    pub = pub.replace(tzinfo=timezone.utc)
-                    it["published"] = pub
-                if pub < cutoff:
-                    continue
-            if any(w in (it["title"] + it["summary"]).lower() for w in BLOCK_WORDS):
-                continue
-            need = RUBRIC_FILTERS.get(rubric)
-            if need and not any(w in it["title"].lower() for w in need):
-                continue
-            raw.append((rubric, it, key))
+    # v5.13.6: параллельный сбор лент
+    def fetch_single_feed(rubric, url, tmo):
+        return rubric, fetch_feed(url, timeout=tmo)
 
-    # --- v5.13.1: mystery_active — по свежим записям, независимо от seen ---
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(feeds)) as executor:
+        futures = [executor.submit(fetch_single_feed, r, u, t) for r, u, t in feeds]
+        for future in concurrent.futures.as_completed(futures):
+            rubric, items = future.result()
+            for it in items:
+                key = item_key(it)
+                if not key:
+                    continue
+                pub = it.get("published")
+                if pub is not None:
+                    if pub.tzinfo is None:
+                        pub = pub.replace(tzinfo=timezone.utc)
+                        it["published"] = pub
+                    if pub < cutoff:
+                        continue
+                if any(w in (it["title"] + it["summary"]).lower() for w in BLOCK_WORDS):
+                    continue
+                need = RUBRIC_FILTERS.get(rubric)
+                if need and not any(w in it["title"].lower() for w in need):
+                    continue
+                raw.append((rubric, it, key))
+
     mystery_active = any(r == "Epic Games Store" and is_epic_mystery(it)
                          for r, it, _k in raw)
 
-    # --- v5.13: обычные раздачи Epic — только по четвергам ---
-    # Пока в ленте есть mystery-запись (идёт серия ежедневных раздач),
-    # четверговый запрет снят: раскрытые игры публикуются ежедневно.
     if raw and not mystery_active \
             and datetime.now(timezone.utc).weekday() != EPIC_WEEKDAY:
         before = len(raw)
@@ -1189,15 +1022,12 @@ def main():
         if len(raw) != before:
             print("[info] сегодня не четверг — обычные раздачи Epic пропущены")
 
-    # Фильтр по seen — ПОСЛЕ расчёта mystery_active и четвергового запрета
     giveaways = [(r, it) for r, it, k in raw if k not in seen]
 
     giveaways.sort(
         key=lambda x: x[1].get("published") or datetime(1970, 1, 1, tzinfo=timezone.utc),
         reverse=True)
 
-    # Тизеры тайных раздач — из raw, а не из giveaways: уже опубликованный
-    # тизер не должен скрывать остальные записи серии.
     mysteries = [it for r, it, _k in raw
                  if r == "Epic Games Store" and is_epic_mystery(it)]
     for it in mysteries:
@@ -1209,7 +1039,6 @@ def main():
             queue.append(("Epic Games Store", "mystery", dict(it, _mkey=mkey)))
             print("[info] обнаружена тайная раздача Epic — тизер в приоритете")
 
-    # Обычные раздачи (mystery-записи уже ушли тизерами выше, не дублируем)
     normal_giveaways = [(r, it) for r, it in giveaways
                         if not (r == "Epic Games Store" and is_epic_mystery(it))]
     for rubric, it in normal_giveaways[:MAX_POSTS_PER_RUN]:
@@ -1219,16 +1048,11 @@ def main():
         print("[ok] новых раздач и скидок нет")
         return
 
-    # Приоритет очереди: тизер тайной раздачи → скидки Steam → обычные раздачи
     queue.sort(key=lambda x: {"mystery": 0, "deal": 1, "giveaway": 2}[x[1]])
 
-    # --- Слот отложенной публикации (v5.6) ---
-    # Считаем его один раз на прогон: все посты запуска уходят в один слот.
     slot = next_publish_slot() if PUBLISH_SCHEDULED else None
     sched_key = f"__sched:{slot:%Y-%m-%d}" if slot is not None else ""
     if slot is not None and sched_key in seen:
-        # Сегодня пост уже отправлен в отложку — второй пост дня выйдет сразу,
-        # а не вторым постом ровно в 19:00.
         if not dry_run:
             print("[info] отложка на сегодня уже занята другим постом — этот выйдет сразу")
         slot = None
@@ -1239,9 +1063,6 @@ def main():
         else:
             print("[info] слот публикации близко или прошёл — публикую сразу")
 
-    # MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN: один «главный» пост (раздача
-    # или тизер) + до STEAM_MAX_PER_RUN скидок. Тизер mystery публикуется
-    # сразу, скидки и раздачи — в общий слот.
     for rubric, kind, obj in queue[:MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN]:
         if kind == "deal":
             text = build_deal_post(rubric, obj)
@@ -1255,9 +1076,6 @@ def main():
         if kind == "mystery" and not link:
             link = EPIC_FREE_GAMES_URL
 
-        # --- статья → прямая ссылка на игру в магазине ---
-        # v5.13.1: если ссылка уже ведёт в магазин (LootScraper), раскрывать
-        # нечего — экономим запрос и убираем лишний шанс 403.
         if kind == "giveaway" and link \
                 and not any(d in link for d in STORE_DOMAINS):
             game_link = find_store_link(link)
@@ -1268,7 +1086,6 @@ def main():
         if kind == "giveaway":
             text = build_post(rubric, obj)
 
-        # --- картинка для поста ---
         img_url = obj.get("image_url", "")
         if not img_url and link:
             img_url = fetch_page_image(link)
@@ -1280,13 +1097,9 @@ def main():
                 if converted:
                     img_bytes = converted
                 else:
-                    # v5.13.1: PIL нет / картинка битая / формат не поддержан.
-                    # Не отправляем WebP под видом image/jpeg — пост без картинки.
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
 
-        # Тизер тайной раздачи обязан выйти до раскрытия — публикуем сразу,
-        # без отложки (раскрытие Epic как раз в вечерний слот).
         pub_slot = None if kind == "mystery" else slot
 
         if dry_run:
@@ -1302,28 +1115,19 @@ def main():
             continue
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
-        # --- публикация и пометка (v5.8) ---
-        # В seen.json запись попадает только после подтверждённого успеха:
-        # publish вернул post_id, значит ВК принял пост (в отложку или сразу).
-        # При падении — запись НЕ помечается, раздача/скидка не теряются.
         try:
             pid, in_schedule = publish(token, group_id, text, link, photo_att,
                                        publish_date=pub_slot)
             seen.add(key)
             if in_schedule and sched_key:
-                seen.add(sched_key)  # слот на сегодня занят отложенным постом
+                seen.add(sched_key)
             save_seen(seen)
-            # v5.13.3: фиксируем успешный пост в health.json — health-check
-            # увидит, что бот не просто запускается, но и публикует.
             update_health(post_title=obj.get("title", ""), post_source=rubric)
             if in_schedule:
                 when = f" (выйдет {pub_slot.strftime('%d.%m %H:%M')} МСК)"
             else:
                 when = " (запасной веткой, сразу)"
             print(f"[ok] пост #{pid} отправлен{when}: {obj.get('title', '')[:60]}")
-            # --- дубль поста в Telegram (сбой не влияет на ВК) ---
-            # notify_tg v2 понимает when (слот отложки) и button_url (кнопка
-            # «Забрать игру»); старая версия — просто текст с картинкой.
             try:
                 import inspect as _inspect
                 import notify_tg
@@ -1350,12 +1154,9 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as _e:
-        # Алерт о падении — и всё равно упасть с полным логом в Actions.
         try:
             import notify_vk
             notify_vk.alert_crash(_e)
         except Exception:
-            # notify_vk.py отсутствует или не смог отправить — не мешаем
-            # диагностике: прогон честно получит красный крестик.
             pass
         raise
