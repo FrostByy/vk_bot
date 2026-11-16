@@ -1,0 +1,32 @@
+# Файлы состояния, которые НЕ должны попадать в репозиторий.
+# ВАЖНО: seen.json и health.json — НАМЕРЕННО не в этом списке,
+# они коммитятся обратно после каждого прогона.
+
+# Временные файлы бота
+seen.json.bak
+seen.json.tmp
+health.json.tmp
+diag.py.bak
+
+# Ротация refresh-токена: живой refresh-токен, не должен утечь в git
+vk_refresh_new.txt
+
+# Локальные отладочные скрипты (по желанию)
+debug_psplus.py
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS / редакторы
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
