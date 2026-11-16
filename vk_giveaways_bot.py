@@ -707,20 +707,50 @@ def upload_photo(token: str, group_id: str, image: bytes) -> str:
 
 # ============================ VK API ============================
 
-def vk_api(method: str, token: str, **params):
-    """Вызов метода VK API. Возвращает поле response или бросает исключение."""
+def vk_api(method: str, token: str, max_attempts: int = 3, **params):
+    """Вызов метода VK API. Возвращает поле response или бросает исключение.
+    v5.13.4: добавлены повторные попытки при сетевых сбоях и временных
+    ошибках VK API (коды 6 и 10). wall.post не ретраится по таймауту,
+    чтобы не создать дубль поста."""
     params["access_token"] = token
     params["v"] = VK_API_VERSION
-    req = urllib.request.Request(
-        "https://api.vk.com/method/" + method,
-        data=urllib.parse.urlencode(params).encode(),
-        headers={"User-Agent": UA},
-    )
-    with urllib.request.urlopen(req, timeout=30) as r:
-        resp = json.loads(r.read())
-    if "error" in resp:
-        raise RuntimeError(resp["error"].get("error_msg", str(resp["error"])))
-    return resp["response"]
+
+    for attempt in range(1, max_attempts + 1):
+        req = urllib.request.Request(
+            "https://api.vk.com/method/" + method,
+            data=urllib.parse.urlencode(params).encode(),
+            headers={"User-Agent": UA},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.loads(r.read())
+            if "error" in resp:
+                err = resp["error"]
+                err_code = err.get("error_code")
+                err_msg = err.get("error_msg", str(err))
+                # 6 = Too many requests per second, 10 = Internal server error
+                if err_code in (6, 10) and attempt < max_attempts:
+                    print(f"[warn] VK API {method}: {err_msg} (код {err_code}) — "
+                          f"повтор {attempt}/{max_attempts}")
+                    time.sleep(2 ** attempt)
+                    continue
+                raise RuntimeError(err_msg)
+            return resp["response"]
+        except (urllib.error.URLError, TimeoutError) as e:
+            # Для wall.post таймаут опасен: пост мог уже выйти, и повтор
+            # создаст дубль на стене. Отдаём ошибку наверх — publish()
+            # переключится на запасную ветку (без картинки).
+            if method == "wall.post" and "timed out" in str(e).lower():
+                print(f"[warn] VK API {method}: таймаут — пост мог выйти, "
+                      f"повтор опасен")
+                raise
+            if attempt < max_attempts:
+                print(f"[warn] VK API {method}: сбой сети ({e}) — "
+                      f"повтор {attempt}/{max_attempts}")
+                time.sleep(2 ** attempt)
+                continue
+            raise
+    raise RuntimeError(f"VK API {method}: исчерпаны все попытки")
 
 # ============================ Дедлайн и заголовок (v5.7) ============================
 
