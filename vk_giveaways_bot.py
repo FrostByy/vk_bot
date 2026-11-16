@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -62,8 +62,30 @@ seen.json.bak, новая пишется во временный файл и а�
 раскрытые игры выходят ежедневно. Приоритет очереди: тизер → скидки
 Steam → раздачи.
 
-Посты выходят с шагом в сутки: один пост за запуск + запуск дважды в день
-по расписанию (см. cron в vk_giveaways.yml).
+Начиная с v5.13.1: фикс v5.13 — mystery_active теперь считается по СВЕЖИМ
+записям лент, до фильтра по seen.json. Раньше после публикации первого
+тизера запись выпадала из giveaways, mystery_active становился False —
+и четверговый запрет включался, хотя серия ежедневных раздач ещё шла:
+раскрытые игры Epic терялись до следующего четверга. Мелочи: картинка
+не уходит в ВК «чужим» форматом (WebP под видом image/jpeg), ссылки,
+уже ведущие в магазин, не раскрываются повторно (экономим 1–2 с на каждой
+раздаче и убираем лишний 403), дедлайн ищется и в заголовке, а не только
+в описании, цены форматируются без экспоненты, дата «сегодня» для дедлайна
+берётся по Москве, а не по часовому поясу раннера. Ключ дедупликации Steam
+теперь steam:{appid} — без привязки к проценту скидки (одна игра = один
+пост, без реакции на колебания процента).
+
+Начиная с v5.13.2: миграция seen.json. После смены схемы ключей в v5.13.1
+в базе остались старые ключи steam:{appid}:{pct} — новый код (steam:{appid})
+их не видел, и игра, уже опубликованная со старым ключом, при следующей
+скидке ушла бы повторно. _migrate_seen() при загрузке конвертирует старые
+ключи в новый формат и заодно выкидывает устаревшие __sched:* (старше
+7 дней). Идемпотентно; в dry-run миграция только в памяти, файл не
+перезаписывается. Плюс в fetch_steam_deals() добавлен явный лог [skip]
+для игр с final=0 — раньше они фильтровались молча, и в логе «со скидкой
+≥70%: 3» не сходилось с фактическим числом постов к публикации (типичный
+случай: F2P-игра в specials с «discounted=true» и discount_percent=70-90%,
+но final_price=0 — «скидка» на то, что и так бесплатно).
 
 Если переменные VK_TOKEN / VK_GROUP_ID не заданы (локальный запуск),
 бот автоматически переходит в режим dry-run: только печать постов в консоль,
@@ -124,7 +146,7 @@ AMAZON_FEED = ("Amazon Prime Gaming",
                "https://feed.eikowagenknecht.com/lootscraper_amazon_game.xml", 180)
 AMAZON_WEEKDAY = 6  # 0 = понедельник ... 6 = воскресенье
 
-MAX_POSTS_PER_RUN = 1      # один пост за запуск — посты идут с шагом в сутки
+MAX_POSTS_PER_RUN = 1      # один «главный» пост (раздача) за запуск
 POST_DELAY_SECONDS = 0     # пауза между постами внутри запуска (при 1 посте не нужна)
 ONLY_FRESH_DAYS = 14       # игнорировать записи старше N дней
 
@@ -159,6 +181,15 @@ CTA_WEEKEND_TEXT = "Играешь на выходных? Плюсни 👍 — 
 EPIC_WEEKDAY = 3        # 0 = понедельник ... 3 = четверг
 MYSTERY_MARKERS = ("mystery game",)
 EPIC_FREE_GAMES_URL = "https://store.epicgames.com/en-US/free-games"
+
+# Текст тизера тайной раздачи (вынесен из build_mystery_post, чтобы
+# редактировать без правки кода)
+MYSTERY_BODY = (
+    "Epic держит название следующей бесплатной игры в секрете до "
+    "самого старта раздачи. Как только игра раскроется — расскажем "
+    "сразу: подписывайтесь, чтобы не пропустить."
+)
+MYSTERY_TAGS = "#тайнаяраздача #халява"
 
 # --- Отложенная публикация (v5.6) ---
 # Пост уходит в отложку ВК (wall.post с publish_date) и выходит сам в
@@ -316,8 +347,17 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
 # ============================ Скидки Steam ============================
 
 def fmt_price(cents: int, currency: str) -> str:
+    """Форматирует цену в копейках/центах в человеческий вид.
+    Целые значения — без дробной части и с разделителем тысяч: «1 999 ₽».
+    Дробные — с двумя знаками: «19.99 $». Экспонента (как у :g на больших
+    числах) не используется никогда."""
     sym = CURRENCY_SYMBOL.get(currency, currency)
-    return f"{cents / 100:g} {sym}"
+    value = cents / 100
+    if value == int(value):
+        text = f"{int(value):,}".replace(",", " ")
+    else:
+        text = f"{value:,.2f}".replace(",", " ")
+    return f"{text} {sym}"
 
 def steam_header_url(appid) -> str:
     """Обложка игры Steam в хорошем разрешении."""
@@ -472,9 +512,14 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
                 continue
             orig = it.get("original_price") or 0
             final = it.get("final_price") or 0
-            if final <= 0:
-                continue  # бесплатные — к раздачам из LootScraper
             appid = it.get("id")
+            if final <= 0:
+                # v5.13.2: F2P-игра в specials с «скидкой» — публиковать
+                # нечего. Раньше фильтровали молча, и в логе «со скидкой
+                # ≥70%: 3» не сходилось с фактическим числом постов.
+                print(f"[skip] {it.get('name', appid)}: final=0 "
+                      f"(уже бесплатна — к скидкам не относится)")
+                continue
             g = games.setdefault(appid, {
                 "title": it.get("name", ""),
                 "discount": dict(),
@@ -490,7 +535,11 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
     for appid, g in games.items():
         if not g["discount"]:
             continue
-        key = f"steam:{appid}:{g['pct_max']}"
+        # v5.13.1: ключ без привязки к pct_max — колебания процента
+        # (70 → 72 → 75) больше не дают три поста про одну игру.
+        # Захочется реагировать на «скидка усилилась» — верните :pct_max
+        # или сделайте порог (например, +10 п.п.).
+        key = f"steam:{appid}"
         if seen and key in seen:
             continue  # уже публиковали — рейтинг заново не запрашиваем
 
@@ -554,6 +603,14 @@ STORE_LINK_PATTERNS = [
 GENERIC_STORE_LINKS = (
     "store.epicgames.com/free-games",
     "store.epicgames.com/en-US/free-games",
+)
+
+# v5.13.1: домены магазинов. Если ссылка уже ведёт в магазин — раскрывать
+# статью не нужно (экономим 1–2 с на каждой раздаче LootScraper и убираем
+# лишний шанс словить 403).
+STORE_DOMAINS = (
+    "store.epicgames.com", "store.steampowered.com",
+    "gog.com", "humblebundle.com", "store.playstation.com",
 )
 
 def find_store_link(article_url: str) -> str:
@@ -642,6 +699,7 @@ def upload_photo(token: str, group_id: str, image: bytes) -> str:
             att = f"photo{p['owner_id']}_{p['id']}"
             print(f"[ok] картинка загружена: {att}")
             return att
+        print("[warn] saveWallPhoto вернул пустой список — пост без картинки")
     except Exception as e:
         print(f"[warn] загрузка картинки не удалась: {e}")
     return ""
@@ -688,10 +746,13 @@ def extract_deadline(text: str) -> str:
     '⏳ Успей до 15 ноября'. Берём самую раннюю будущую дату в пределах
     60 дней; дата без года, оказавшаяся в прошлом, трактуется как
     следующий год. Ничего не нашли — возвращаем '', и строка в пост
-    просто не выводится (пост не ломается)."""
+    просто не выводится (пост не ломается).
+
+    v5.13.1: «сегодня» считаем по Москве — на GitHub Actions системное
+    время UTC, и около полуночи МСК дедлайн мог уехать на день."""
     if not text:
         return ""
-    today = date.today()
+    today = datetime.now(ZoneInfo(SCHEDULE_TZ)).date()
     candidates = list()
 
     for m in _ISO_RE.finditer(text):
@@ -779,11 +840,9 @@ def build_mystery_post(rubric: str, item: dict) -> str:
     e = EMOJI.get(rubric, "\U0001F381")
     parts = [f"{e} ТАЙНАЯ РАЗДАЧА | {rubric}", "",
              "\u25B8 Mystery Game", "",
-             "Epic держит название следующей бесплатной игры в секрете до "
-             "самого старта раздачи. Как только игра раскроется — расскажем "
-             "сразу: подписывайтесь, чтобы не пропустить.", "",
+             MYSTERY_BODY, "",
              (item.get("link") or EPIC_FREE_GAMES_URL), "",
-             "#тайнаяраздача #халява"]
+             MYSTERY_TAGS]
     return "\n".join(parts)
 
 def build_post(rubric: str, item: dict) -> str:
@@ -805,7 +864,9 @@ def build_post(rubric: str, item: dict) -> str:
                   "(Essential, Extra и Premium).", ""]
     if item["summary"]:
         parts += [item["summary"][:300], ""]
-    deadline = extract_deadline(item.get("summary", ""))
+    # v5.13.1: дата «до …» часто стоит прямо в заголовке — ищем в обоих полях
+    deadline = extract_deadline(
+        f"{item.get('title', '')} {item.get('summary', '')}")
     if deadline:
         parts += [deadline, ""]
     parts.append(item["link"])
@@ -874,16 +935,69 @@ def publish(token: str, group_id: str, text: str, link: str = "",
 
 # ============================ Дедупликация ============================
 
+def _safe_date(s: str):
+    """Парсит 'YYYY-MM-DD'. Возвращает date или None. Тихо: без исключений,
+    без логов — используется для мягкой чистки мусорных ключей."""
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+def _migrate_seen(seen: set) -> set:
+    """v5.13.2: приводит seen.json к актуальной схеме ключей.
+
+    1) steam:{appid}:{pct} → steam:{appid} — после смены схемы в v5.13.1
+       старые ключи перестали матчиться, и уже опубликованная игра при
+       следующей скидке ушла бы на стену повторно.
+    2) __sched:* старше 7 дней — выбрасываем: слоты давно прошли, ключи
+       только копятся.
+
+    Идемпотентно: повторный прогон ничего не меняет. В dry-run миграция
+    выполняется в памяти, файл не перезаписывается (см. load_seen)."""
+    migrated = set()
+    steam_changed = 0
+    for k in seen:
+        if k.startswith("steam:") and k.count(":") == 2:
+            parts = k.split(":")
+            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                migrated.add(f"steam:{parts[1]}")
+                steam_changed += 1
+                continue
+        migrated.add(k)
+
+    cutoff = datetime.now(timezone.utc).date() - timedelta(days=7)
+    sched_dropped = 0
+    cleaned = set()
+    for k in migrated:
+        if k.startswith("__sched:"):
+            d = _safe_date(k[len("__sched:"):])
+            if d is not None and d < cutoff:
+                sched_dropped += 1
+                continue
+        cleaned.add(k)
+
+    if steam_changed:
+        print(f"[info] seen.json: миграция ключей Steam {steam_changed} шт. "
+              f"(steam:appid:pct → steam:appid)")
+    if sched_dropped:
+        print(f"[info] seen.json: удалено устаревших __sched:* ключей: "
+              f"{sched_dropped}")
+    return cleaned
+
 def load_seen(write_fix: bool = True) -> set:
     """Читает seen.json; при повреждении пытается спасти записи регуляркой
     и перезаписать файл чистым JSON. Так бот не начнёт с пустой базы
     и не завалит стену повторами.
     write_fix=False (dry-run) — файл только читается, не перезаписывается:
-    dry-run вообще не должен трогать seen.json (v5.8)."""
+    dry-run вообще не должен трогать seen.json (v5.8).
+
+    v5.13.2: любое успешное чтение проходит через _migrate_seen() —
+    старые ключи steam:appid:pct конвертируются в steam:appid, устаревшие
+    __sched:* выкидываются. В dry-run миграция живёт только в памяти."""
     if os.path.exists(SEEN_FILE):
         try:
             with open(SEEN_FILE, encoding="utf-8") as f:
-                return set(json.load(f))
+                return _migrate_seen(set(json.load(f)))
         except Exception as e:
             print(f"[warn] seen.json повреждён ({e}) — пробую спасти записи")
             try:
@@ -892,6 +1006,7 @@ def load_seen(write_fix: bool = True) -> set:
                 keys = set(re.findall(r'"([^"]+)"', raw))
                 if keys:
                     print(f"[ok] восстановлено записей: {len(keys)}")
+                    keys = _migrate_seen(keys)
                     if write_fix:
                         save_seen(keys)  # перезаписываем файл чистой версией
                     return keys
@@ -951,7 +1066,13 @@ def main():
 
     # --- Раздачи из лент ---
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
-    giveaways = list()
+    # v5.13.1: сначала собираем свежие записи БЕЗ фильтра по seen — по ним
+    # считаем mystery_active. Раньше mystery_active вычислялся по giveaways
+    # (уже отфильтрованным по seen): после публикации первого тизера запись
+    # выпадала, mystery_active становился False, и четверговый запрет
+    # включался, хотя серия ежедневных раздач ещё шла — раскрытые игры Epic
+    # терялись до следующего четверга.
+    raw = list()  # (rubric, item, key)
 
     # Список лент на сегодня: базовый + Amazon по воскресеньям
     feeds = list(FEEDS)
@@ -962,12 +1083,15 @@ def main():
     for rubric, url, tmo in feeds:
         for it in fetch_feed(url, timeout=tmo):
             key = item_key(it)
-            if not key or key in seen:
+            if not key:
                 continue
             pub = it.get("published")
             if pub is not None:
                 if pub.tzinfo is None:
+                    # нормализуем на месте: сортировка ниже смешивает aware
+                    # и naive даты иначе упадёт
                     pub = pub.replace(tzinfo=timezone.utc)
+                    it["published"] = pub
                 if pub < cutoff:
                     continue
             if any(w in (it["title"] + it["summary"]).lower() for w in BLOCK_WORDS):
@@ -975,30 +1099,34 @@ def main():
             need = RUBRIC_FILTERS.get(rubric)
             if need and not any(w in it["title"].lower() for w in need):
                 continue
-            giveaways.append((rubric, it))
+            raw.append((rubric, it, key))
 
-    # --- v5.13: тайные раздачи Epic (Mystery Game) ---
-    mysteries = [it for r, it in giveaways
-                 if r == "Epic Games Store" and is_epic_mystery(it)]
-    mystery_active = bool(mysteries)
+    # --- v5.13.1: mystery_active — по свежим записям, независимо от seen ---
+    mystery_active = any(r == "Epic Games Store" and is_epic_mystery(it)
+                         for r, it, _k in raw)
 
     # --- v5.13: обычные раздачи Epic — только по четвергам ---
     # Пока в ленте есть mystery-запись (идёт серия ежедневных раздач),
     # четверговый запрет снят: раскрытые игры публикуются ежедневно.
-    if giveaways and not mystery_active \
+    if raw and not mystery_active \
             and datetime.now(timezone.utc).weekday() != EPIC_WEEKDAY:
-        before = len(giveaways)
-        giveaways = [(r, it) for r, it in giveaways
-                     if r != "Epic Games Store" or is_epic_mystery(it)]
-        if len(giveaways) != before:
+        before = len(raw)
+        raw = [(r, it, k) for r, it, k in raw
+               if r != "Epic Games Store" or is_epic_mystery(it)]
+        if len(raw) != before:
             print("[info] сегодня не четверг — обычные раздачи Epic пропущены")
 
-    giveaways.sort(key=lambda x: x[1].get("published") or datetime(1970, 1, 1, tzinfo=timezone.utc),
-                   reverse=True)
+    # Фильтр по seen — ПОСЛЕ расчёта mystery_active и четвергового запрета
+    giveaways = [(r, it) for r, it, k in raw if k not in seen]
 
-    # Тизеры тайных раздач — в очередь в приоритете, до любых других постов.
-    # Дедупликация по записи ленты + дате: Epic каждый день кладёт в ленту
-    # новую mystery-запись — тизер выйдет на каждый день серии без повторов.
+    giveaways.sort(
+        key=lambda x: x[1].get("published") or datetime(1970, 1, 1, tzinfo=timezone.utc),
+        reverse=True)
+
+    # Тизеры тайных раздач — из raw, а не из giveaways: уже опубликованный
+    # тизер не должен скрывать остальные записи серии.
+    mysteries = [it for r, it, _k in raw
+                 if r == "Epic Games Store" and is_epic_mystery(it)]
     for it in mysteries:
         pub = it.get("published")
         day = (pub.strftime("%Y-%m-%d") if pub
@@ -1008,9 +1136,10 @@ def main():
             queue.append(("Epic Games Store", "mystery", dict(it, _mkey=mkey)))
             print("[info] обнаружена тайная раздача Epic — тизер в приоритете")
 
-    for rubric, it in giveaways[:MAX_POSTS_PER_RUN]:
-        if rubric == "Epic Games Store" and is_epic_mystery(it):
-            continue  # mystery-запись — не раздача, публикуется как тизер выше
+    # Обычные раздачи (mystery-записи уже ушли тизерами выше, не дублируем)
+    normal_giveaways = [(r, it) for r, it in giveaways
+                        if not (r == "Epic Games Store" and is_epic_mystery(it))]
+    for rubric, it in normal_giveaways[:MAX_POSTS_PER_RUN]:
         queue.append((rubric, "giveaway", it))
 
     if not queue:
@@ -1037,6 +1166,9 @@ def main():
         else:
             print("[info] слот публикации близко или прошёл — публикую сразу")
 
+    # MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN: один «главный» пост (раздача
+    # или тизер) + до STEAM_MAX_PER_RUN скидок. Тизер mystery публикуется
+    # сразу, скидки и раздачи — в общий слот.
     for rubric, kind, obj in queue[:MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN]:
         if kind == "deal":
             text = build_deal_post(rubric, obj)
@@ -1051,7 +1183,10 @@ def main():
             link = EPIC_FREE_GAMES_URL
 
         # --- статья → прямая ссылка на игру в магазине ---
-        if kind == "giveaway" and link:
+        # v5.13.1: если ссылка уже ведёт в магазин (LootScraper), раскрывать
+        # нечего — экономим запрос и убираем лишний шанс 403.
+        if kind == "giveaway" and link \
+                and not any(d in link for d in STORE_DOMAINS):
             game_link = find_store_link(link)
             if game_link:
                 print(f"[ok] ссылка на игру в магазине: {game_link[:90]}")
@@ -1071,6 +1206,11 @@ def main():
                 converted = to_jpeg(img_bytes)
                 if converted:
                     img_bytes = converted
+                else:
+                    # v5.13.1: PIL нет / картинка битая / формат не поддержан.
+                    # Не отправляем WebP под видом image/jpeg — пост без картинки.
+                    print("[warn] картинка не конвертирована — пост без картинки")
+                    img_bytes = b""
 
         # Тизер тайной раздачи обязан выйти до раскрытия — публикуем сразу,
         # без отложки (раскрытие Epic как раз в вечерний слот).
