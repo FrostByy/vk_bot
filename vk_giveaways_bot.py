@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.8 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.9 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -102,6 +102,12 @@ Steam → раздачи.
 Рейтинг игры записывается в кэш на 7 дней, что избавляет бота от
 необходимости каждый день стучаться в Steam API и снижает риск
 получить 403 Forbidden. Кэш коммитится в репозиторий.
+
+Начиная с v5.13.9: добавлена проверка «жива ли раздача» (check_url_alive).
+Перед публикацией бот делает быстрый HEAD-запрос по ссылке. Если сайт
+отдаёт 404 (Not Found) или 410 (Gone) — раздача пропускается, чтобы
+не постить битые ссылки. Если сайт отдаёт 403 (бот-защита) или таймаут —
+ссылка считается живой, публикация не блокируется.
 
 Если переменные VK_TOKEN / VK_GROUP_ID не заданы (локальный запуск),
 бот автоматически переходит в режим dry-run: только печать постов в консоль,
@@ -235,6 +241,27 @@ def http_get(url: str, timeout: int = 25, headers: dict = None) -> bytes:
     req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
+
+def check_url_alive(url: str) -> bool:
+    """v5.13.9: HEAD-запрос для проверки, жива ли раздача.
+    Возвращает False только если сайт явно ответил 404/410.
+    При 403 (анти-бот), 405 (HEAD запрещен) или таймауте считаем, что жива."""
+    if not url:
+        return True
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={
+            "User-Agent": STEAM_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        })
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status < 400
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            print(f"[warn] ссылка мертва (HTTP {e.code}): {url[:80]}")
+            return False
+        return True
+    except Exception:
+        return True
 
 # ============================ Отложка ============================
 
@@ -1109,6 +1136,12 @@ def main():
         link = obj.get("link", "")
         if kind == "mystery" and not link:
             link = EPIC_FREE_GAMES_URL
+
+        # v5.13.9: проверка, что ссылка жива (не отдаёт 404)
+        if kind in ("giveaway", "mystery") and link:
+            if not check_url_alive(link):
+                print(f"[skip] {obj.get('title', '')[:40]} — битая ссылка, пропускаю пост")
+                continue
 
         if kind == "giveaway" and link \
                 and not any(d in link for d in STORE_DOMAINS):
