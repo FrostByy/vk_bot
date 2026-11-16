@@ -31,6 +31,9 @@ notify_vk.py — алерт о падении бота в личку админ�
 ВАЖНО: сообщество может писать пользователю только ПОСЛЕ того, как
 пользователь сам написал сообществу первым. Откройте диалог с сообществом
 и отправьте любое сообщение — после этого алерты гарантированно доходят.
+
+v5.13.4: добавлены повторные попытки при сетевых сбоях и ошибках VK (6, 10).
+Безопасно, так как messages.send использует random_id.
 """
 
 import os
@@ -39,6 +42,7 @@ import json
 import time
 import traceback
 import urllib.request
+import urllib.error
 import urllib.parse
 
 VK_API_URL = "https://api.vk.com/method/"
@@ -64,11 +68,13 @@ def run_url() -> str:
 
 
 def send(text: str) -> bool:
-    """Шлёт сообщение админу от имени сообщества. True — доставлено."""
+    """Шлёт сообщение админу от имени сообщества. True — доставлено.
+    Ретраит сетевые ошибки и VK коды 6/10, так как random_id защищает от дублей."""
     token, admin = _env("VK_TOKEN"), _env("VK_ADMIN_ID")
     if not token or not admin:
         print("[alert] VK_TOKEN или VK_ADMIN_ID не заданы — алерт не отправлен.")
         return False
+    
     params = {
         "access_token": token,
         "v": VK_API_VERSION,
@@ -76,22 +82,36 @@ def send(text: str) -> bool:
         "message": text[:3900],
         "random_id": str(time.time_ns()),  # защита от дублей ВК
     }
-    req = urllib.request.Request(
-        VK_API_URL + "messages.send",
-        data=urllib.parse.urlencode(params).encode(),
-        headers={"User-Agent": "VK Giveaways Bot"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            resp = json.loads(r.read())
-        if "error" in resp:
-            print(f"[alert] не отправлен: {resp['error'].get('error_msg', resp['error'])}")
+
+    for attempt in range(1, 4):
+        req = urllib.request.Request(
+            VK_API_URL + "messages.send",
+            data=urllib.parse.urlencode(params).encode(),
+            headers={"User-Agent": "VK Giveaways Bot"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.loads(r.read())
+            if "error" in resp:
+                err = resp["error"]
+                code = err.get("error_code")
+                msg = err.get("error_msg", str(err))
+                if code in (6, 10) and attempt < 3:
+                    print(f"[alert] VK API {code}: {msg} — повтор {attempt}/3")
+                    time.sleep(2 ** attempt)
+                    continue
+                print(f"[alert] не отправлен: {msg}")
+                return False
+            print("[alert] отправлен: сообщение доставлено админу")
+            return True
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < 3:
+                print(f"[alert] сбой сети ({e}) — повтор {attempt}/3")
+                time.sleep(2 ** attempt)
+                continue
+            print(f"[alert] не отправлен (сеть/API): {e}")
             return False
-        print("[alert] отправлен: сообщение доставлено админу")
-        return True
-    except Exception as e:
-        print(f"[alert] не отправлен (сеть/API): {e}")
-        return False
+    return False
 
 
 def alert_crash(exc: BaseException) -> None:

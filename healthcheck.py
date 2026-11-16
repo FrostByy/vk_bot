@@ -13,6 +13,8 @@ Self-contained: НЕ зависит от notify_vk.py — чтобы алерт 
 основной код бота сломан полностью. Это принципиально: health-check не
 должен падать вместе с тем, что он проверяет.
 
+v5.13.4: добавлены повторные попытки при отправке алерта (сеть, 6, 10).
+
 Exit code:
   0 — всё в порядке (или health.json отсутствует — первый запуск);
   1 — есть проблема (алерт отправлен или не смог отправиться).
@@ -28,6 +30,8 @@ import json
 import os
 import random
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
@@ -43,7 +47,8 @@ MAX_POST_AGE_DAYS = 3
 
 def vk_send(token: str, peer_id: int, message: str) -> bool:
     """Отправляет сообщение в личку админу от имени сообщества.
-    Возвращает True при успехе, False при любой ошибке (не бросает)."""
+    Возвращает True при успехе, False при любой ошибке (не бросает).
+    Ретраит сетевые ошибки и VK коды 6/10."""
     params = {
         "access_token": token,
         "v": VK_API_VERSION,
@@ -52,21 +57,37 @@ def vk_send(token: str, peer_id: int, message: str) -> bool:
         "random_id": random.randint(1, 2**31 - 1),
         "from_group": 1,
     }
-    req = urllib.request.Request(
-        "https://api.vk.com/method/messages.send",
-        data=urllib.parse.urlencode(params).encode(),
-        headers={"User-Agent": UA},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            resp = json.loads(r.read())
-        if "error" in resp:
-            print(f"[err] VK API: {resp['error'].get('error_msg')}", file=sys.stderr)
+
+    for attempt in range(1, 4):
+        req = urllib.request.Request(
+            "https://api.vk.com/method/messages.send",
+            data=urllib.parse.urlencode(params).encode(),
+            headers={"User-Agent": UA},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.loads(r.read())
+            if "error" in resp:
+                err = resp["error"]
+                code = err.get("error_code")
+                msg = err.get("error_msg", str(err))
+                if code in (6, 10) and attempt < 3:
+                    print(f"[err] VK API {code}: {msg} — повтор {attempt}/3",
+                          file=sys.stderr)
+                    time.sleep(2 ** attempt)
+                    continue
+                print(f"[err] VK API: {msg}", file=sys.stderr)
+                return False
+            return True
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < 3:
+                print(f"[err] VK API (сеть): {e} — повтор {attempt}/3",
+                      file=sys.stderr)
+                time.sleep(2 ** attempt)
+                continue
+            print(f"[err] VK API (сеть): {e}", file=sys.stderr)
             return False
-        return True
-    except Exception as e:
-        print(f"[err] VK API: {e}", file=sys.stderr)
-        return False
+    return False
 
 
 def parse_dt(s: str):

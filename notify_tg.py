@@ -29,12 +29,17 @@ notify_tg.py — дубль постов бота в Telegram-канал (v5.11)
   python notify_tg.py "тест поста в Telegram"
 
 Если что-то из переменных не задано — модуль молчит и ничего не ломает.
+
+v5.13.4: добавлены повторные попытки. Обрабатываем 429 (Telegram говорит,
+сколько ждать) и 5xx. Сетевые ошибки ретраим с экспоненциальным бэкоффом.
 """
 
 import os
 import sys
 import json
+import time
 import urllib.request
+import urllib.error
 import urllib.parse
 
 TG_API_URL = "https://api.telegram.org/bot{token}/{method}"
@@ -50,22 +55,42 @@ def configured() -> bool:
 
 
 def _call(method: str, params: dict) -> bool:
-    """POST к Telegram Bot API. True — метод отработал без ошибки."""
-    req = urllib.request.Request(
-        TG_API_URL.format(token=_env("TG_TOKEN"), method=method),
-        data=urllib.parse.urlencode(params).encode(),
-        headers={"User-Agent": "VK Giveaways Bot"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            resp = json.loads(r.read())
-        if not resp.get("ok"):
-            print(f"[tg] {method}: ошибка API: {resp.get('description', resp)}")
+    """POST к Telegram Bot API. True — метод отработал без ошибки.
+    Ретраит 429 (с учётом retry_after), 5xx и сетевые сбои."""
+    for attempt in range(1, 4):
+        req = urllib.request.Request(
+            TG_API_URL.format(token=_env("TG_TOKEN"), method=method),
+            data=urllib.parse.urlencode(params).encode(),
+            headers={"User-Agent": "VK Giveaways Bot"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.loads(r.read())
+            if not resp.get("ok"):
+                err_code = resp.get("error_code")
+                desc = resp.get("description", str(resp))
+                if err_code == 429 and attempt < 3:
+                    # Telegram сам говорит, сколько секунд подождать
+                    wait = resp.get("parameters", {}).get("retry_after", 2 ** attempt)
+                    print(f"[tg] {method}: 429 Too Many Requests, пауза {wait}s")
+                    time.sleep(wait)
+                    continue
+                if err_code in (500, 502, 503, 504) and attempt < 3:
+                    print(f"[tg] {method}: ошибка сервера {err_code}, "
+                          f"повтор {attempt}/3")
+                    time.sleep(2 ** attempt)
+                    continue
+                print(f"[tg] {method}: ошибка API: {desc}")
+                return False
+            return True
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < 3:
+                print(f"[tg] {method}: сбой сети ({e}), повтор {attempt}/3")
+                time.sleep(2 ** attempt)
+                continue
+            print(f"[tg] {method}: сбой (сеть/API): {e}")
             return False
-        return True
-    except Exception as e:
-        print(f"[tg] {method}: сбой (сеть/API): {e}")
-        return False
+    return False
 
 
 def send_message(text: str) -> bool:
