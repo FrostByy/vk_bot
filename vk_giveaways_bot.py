@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.8 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -98,6 +98,11 @@ Steam → раздачи.
 появляются в ленте. Дедупликация через seen.json защищает от повторных
 постов об одной и той же игре.
 
+Начиная с v5.13.8: добавлен кэш рейтингов Steam (ratings_cache.json).
+Рейтинг игры записывается в кэш на 7 дней, что избавляет бота от
+необходимости каждый день стучаться в Steam API и снижает риск
+получить 403 Forbidden. Кэш коммитится в репозиторий.
+
 Если переменные VK_TOKEN / VK_GROUP_ID не заданы (локальный запуск),
 бот автоматически переходит в режим dry-run: только печать постов в консоль,
 без публикации.
@@ -158,6 +163,8 @@ ONLY_FRESH_DAYS = 14
 
 SEEN_FILE = "seen.json"
 HEALTH_FILE = "health.json"
+RATINGS_FILE = "ratings_cache.json"
+RATING_TTL_DAYS = 7
 
 CTA_TEXT = "Забрал? Плюсни 👍 — так я пойму, что постить чаще."
 
@@ -168,7 +175,6 @@ FREE_WEEKEND_MARKERS = (
 
 CTA_WEEKEND_TEXT = "Играешь на выходных? Плюсни 👍 — так я пойму, что постить чаще."
 
-# --- Epic тайные раздачи ---
 MYSTERY_MARKERS = ("mystery game",)
 EPIC_FREE_GAMES_URL = "https://store.epicgames.com/en-US/free-games"
 
@@ -179,14 +185,12 @@ MYSTERY_BODY = (
 )
 MYSTERY_TAGS = "#тайнаяраздача #халява"
 
-# --- Отложенная публикация ---
 POST_HOUR = 19
 POST_MINUTE = 0
 PUBLISH_SCHEDULED = True
 SCHEDULE_TZ = "Europe/Moscow"
 SLOT_MARGIN_MINUTES = 10
 
-# --- Скидки Steam ---
 STEAM_REGIONS = [
     ("Россия", "ru", "RUB"),
     ("Казахстан", "kz", "KZT"),
@@ -311,6 +315,26 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
                 time.sleep(3)
     return list()
 
+# ============================ Кэш рейтингов ============================
+
+def load_ratings_cache() -> dict:
+    if os.path.exists(RATINGS_FILE):
+        try:
+            with open(RATINGS_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+def save_ratings_cache(cache: dict):
+    try:
+        tmp = RATINGS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, RATINGS_FILE)
+    except Exception as e:
+        print(f"[warn] {RATINGS_FILE} не сохранён: {e}")
+
 # ============================ Скидки Steam ============================
 
 def fmt_price(cents: int, currency: str) -> str:
@@ -345,7 +369,7 @@ def _parse_rating_from_page(page: str):
     total = int(re.sub(r"[^\d]", "", m.group(3)) or 0)
     return pct, rating_desc_ru(pct), total
 
-def fetch_steam_rating(appid) -> tuple:
+def _fetch_steam_rating_uncached(appid) -> tuple:
     hdrs = {"User-Agent": STEAM_UA,
             "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9,ru;q=0.8"}
@@ -430,7 +454,31 @@ def fetch_steam_rating(appid) -> tuple:
     print(f"[warn] отзывы не получены для {appid}: {last_err}")
     return None, "", 0
 
-def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
+def fetch_steam_rating(appid, cache: dict) -> tuple:
+    now = datetime.now(timezone.utc)
+    if str(appid) in cache:
+        cached = cache[str(appid)]
+        try:
+            updated = datetime.fromisoformat(cached["updated"])
+            if updated.tzinfo is None:
+                updated = updated.replace(tzinfo=timezone.utc)
+            if (now - updated).days < RATING_TTL_DAYS:
+                return cached["pct"], cached["desc"], cached["total"]
+        except Exception:
+            pass
+
+    pct, desc, total = _fetch_steam_rating_uncached(appid)
+    
+    if pct is not None and cache is not None:
+        cache[str(appid)] = {
+            "pct": pct,
+            "desc": desc,
+            "total": total,
+            "updated": now.isoformat(timespec="seconds")
+        }
+    return pct, desc, total
+
+def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None, cache: dict = None):
     url_tpl = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
     
     def fetch_region(label, cc, cur):
@@ -485,7 +533,7 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
         if seen and key in seen:
             continue
 
-        rating_pct, rating_desc, n_reviews = fetch_steam_rating(appid)
+        rating_pct, rating_desc, n_reviews = fetch_steam_rating(appid, cache)
         if rating_pct is not None and rating_pct < STEAM_MIN_RATING:
             print(f"[skip] {g['title']}: рейтинг {rating_pct}% — "
                   f"ниже порога {STEAM_MIN_RATING}%")
@@ -962,12 +1010,17 @@ def main():
         update_health()
 
     seen = load_seen(write_fix=not dry_run)
+    ratings_cache = load_ratings_cache()
+    
     queue = list()  # (rubric, kind, obj)
 
     # --- Скидки Steam в приоритете ---
     for d in fetch_steam_deals(STEAM_REGIONS, STEAM_MIN_DISCOUNT,
-                               STEAM_MAX_PER_RUN, seen=seen):
+                               STEAM_MAX_PER_RUN, seen=seen, cache=ratings_cache):
         queue.append(("Скидки Steam", "deal", d))
+        
+    if not dry_run:
+        save_ratings_cache(ratings_cache)
 
     # --- Раздачи из лент ---
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
