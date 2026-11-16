@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.12 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -52,6 +52,15 @@ seen.json.bak, новая пишется во временный файл и а�
 описанию записи ленты). Мотивация: пост про «Ил-2 Штурмовик: Битва за
 Сталинград» (free weekend) вышел с шапкой «РАЗДАЧА», хотя игра лишь
 временно бесплатна.
+
+Начиная с v5.13: обычные раздачи Epic публикуются только по четвергам
+(EPIC_WEEKDAY) — они меняются раз в неделю. Лента Epic при этом читается
+ежедневно: во время распродаж Epic каждый день дарит «Mystery Game»
+(тайную раздачу, название скрыто до старта). Увидев mystery-запись, бот
+выпускает тизер «ТАЙНАЯ РАЗДАЧА» сразу (без отложки), дедуплицирует его
+по записи ленты и дате, а на время серии снимает четверговый запрет —
+раскрытые игры выходят ежедневно. Приоритет очереди: тизер → скидки
+Steam → раздачи.
 
 Посты выходят с шагом в сутки: один пост за запуск + запуск дважды в день
 по расписанию (см. cron в vk_giveaways.yml).
@@ -123,7 +132,7 @@ SEEN_FILE = "seen.json"
 
 # --- Призыв в конце постов раздач (v5.7) ---
 # Пустая строка "" = призыв не добавлять.
-CTA_TEXT = "Забрал? Плюсни \U0001F44D — так я пойму, что постить чаще."
+CTA_TEXT = "Забрал? Плюсни 👍 — так я пойму, что постить чаще."
 
 # --- v5.12: различаем раздачу навсегда и бесплатные выходные ---
 # Free weekend — игра временно бесплатна (потом снова платная); раздача —
@@ -138,7 +147,18 @@ FREE_WEEKEND_MARKERS = (
 
 # Отдельный призыв для бесплатных выходных: «Забрал?» там не к месту —
 # забрать игру нельзя, она после акции снова станет платной.
-CTA_WEEKEND_TEXT = "Играешь на выходных? Плюсни \U0001F44D — так я пойму, что постить чаще."
+CTA_WEEKEND_TEXT = "Играешь на выходных? Плюсни 👍 — так я пойму, что постить чаще."
+
+# --- v5.13: Epic — четверги и тайные раздачи ---
+# Обычные раздачи Epic меняются раз в неделю (по четвергам), поэтому вне
+# четверга они не публикуются. Но во время распродаж Epic каждый день
+# дарит «Mystery Game» — название держится в секрете до старта. Чтобы не
+# пропустить ежедневную серию, лента Epic читается ежедневно, а тизер
+# mystery-записи выходит сразу, без отложки. Пока в ленте есть mystery,
+# четверговый запрет для Epic снят — раскрытые игры публикуются ежедневно.
+EPIC_WEEKDAY = 3        # 0 = понедельник ... 3 = четверг
+MYSTERY_MARKERS = ("mystery game",)
+EPIC_FREE_GAMES_URL = "https://store.epicgames.com/en-US/free-games"
 
 # --- Отложенная публикация (v5.6) ---
 # Пост уходит в отложку ВК (wall.post с publish_date) и выходит сам в
@@ -176,22 +196,23 @@ RUBRIC_FILTERS = {
 }
 
 EMOJI = {
-    "Epic Games Store": "\U0001F381",
-    "Epic Mobile (Android)": "\U0001F4F1",
-    "Epic Mobile (iOS)": "\U0001F4F1",
-    "GOG": "\U0001F381",
-    "Humble": "\U0001F381",
-    "Steam": "\U0001F381",
-    "Amazon Prime Gaming": "\U0001F5C4",
-    "App Store": "\U0001F4F1",
-    "Google Play": "\U0001F4F1",
-    "LootScraper": "\U0001F381",
-    "Халява (RU)": "\U0001F381",
-    "PS Plus": "\U0001F3AE",
-    "Скидки Steam": "\U0001F525",
+    "Epic Games Store": "🎁",
+    "Epic Mobile (Android)": "📱",
+    "Epic Mobile (iOS)": "📱",
+    "GOG": "🎁",
+    "Humble": "🎁",
+    "Steam": "🎁",
+    "Amazon Prime Gaming": "🗄",
+    "App Store": "📱",
+    "Google Play": "📱",
+    "LootScraper": "🎁",
+    "Халява (RU)": "🎁",
+    "PS Plus": "🎮",
+    "Скидки Steam": "🔥",
 }
 
-CURRENCY_SYMBOL = {"RUB": "\u20BD", "KZT": "\u20B8", "USD": "$", "EUR": "\u20AC"}
+CURRENCY_SYMBOL = {"RUB": "₽", "KZT": "₸", "USD": "$", "EUR": "€"}
+
 
 # ============================ HTTP ============================
 
@@ -496,6 +517,7 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
         print(f"[ok] Steam скидок к публикации: {len(out)}")
     return out
 
+
 # ============================ Картинки ============================
 
 OG_IMAGE_RE = re.compile(
@@ -744,6 +766,26 @@ def is_free_weekend(item: dict) -> bool:
     text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
     return any(m in text for m in FREE_WEEKEND_MARKERS)
 
+def is_epic_mystery(item: dict) -> bool:
+    """v5.13: True, если запись ленты Epic — «Mystery Game»: тайная раздача,
+    название игры Epic раскрывает только в момент старта."""
+    text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
+    return any(m in text for m in MYSTERY_MARKERS)
+
+def build_mystery_post(rubric: str, item: dict) -> str:
+    """Тизер тайной раздачи Epic: названия ещё нет — рассказываем про сам
+    формат и призываем не пропустить раскрытие. Публикуется сразу,
+    без отложки: тизер обязан выйти до раскрытия игры."""
+    e = EMOJI.get(rubric, "\U0001F381")
+    parts = [f"{e} ТАЙНАЯ РАЗДАЧА | {rubric}", "",
+             "\u25B8 Mystery Game", "",
+             "Epic держит название следующей бесплатной игры в секрете до "
+             "самого старта раздачи. Как только игра раскроется — расскажем "
+             "сразу: подписывайтесь, чтобы не пропустить.", "",
+             (item.get("link") or EPIC_FREE_GAMES_URL), "",
+             "#тайнаяраздача #халява"]
+    return "\n".join(parts)
+
 def build_post(rubric: str, item: dict) -> str:
     """v5.12: для free weekend — своя шапка «БЕСПЛАТНЫЕ ВЫХОДНЫЕ», свои
     хештеги и призыв; для обычных раздач всё как раньше."""
@@ -752,11 +794,11 @@ def build_post(rubric: str, item: dict) -> str:
     if weekend:
         header = f"{e} БЕСПЛАТНЫЕ ВЫХОДНЫЕ | {rubric}"
         cta = CTA_WEEKEND_TEXT
-        tags = "#\u0431\u0435\u0441\u043f\u043b\u0430\u0442\u043d\u044b\u0435\u0432\u044b\u0445\u043e\u0434\u043d\u044b\u0435 #\u0445\u0430\u043b\u044f\u0432\u0430"
+        tags = "#бесплатныевыходные #халява"
     else:
         header = f"{e} РАЗДАЧА | {rubric}"
         cta = CTA_TEXT
-        tags = "#\u0440\u0430\u0437\u0434\u0430\u0447\u0430 #\u0445\u0430\u043b\u044f\u0432\u0430"
+        tags = "#раздача #халява"
     parts = [header, "", f"\u25B8 {clean_title(item['title'])}", ""]
     if rubric == "PS Plus":
         parts += ["Игры месяца доступны подписчикам PS Plus "
@@ -786,7 +828,7 @@ def build_deal_post(rubric: str, deal: dict) -> str:
         elif desc:
             parts.append(f"• Отзывы: {desc}")
     parts += ["", deal["link"], "",
-              "#\u0441\u043a\u0438\u0434\u043a\u0430 #\u0438\u0433\u0440\u044b"]
+              "#скидка #игры"]
     return "\n".join(parts)
 
 def vk_post(token: str, group_id: str, message: str, attachments: str = "",
@@ -881,6 +923,7 @@ def save_seen(seen: set):
 def item_key(item: dict) -> str:
     return item.get("link") or item.get("title", "")
 
+
 # ============================ main ============================
 
 def main():
@@ -933,17 +976,49 @@ def main():
             if need and not any(w in it["title"].lower() for w in need):
                 continue
             giveaways.append((rubric, it))
+
+    # --- v5.13: тайные раздачи Epic (Mystery Game) ---
+    mysteries = [it for r, it in giveaways
+                 if r == "Epic Games Store" and is_epic_mystery(it)]
+    mystery_active = bool(mysteries)
+
+    # --- v5.13: обычные раздачи Epic — только по четвергам ---
+    # Пока в ленте есть mystery-запись (идёт серия ежедневных раздач),
+    # четверговый запрет снят: раскрытые игры публикуются ежедневно.
+    if giveaways and not mystery_active \
+            and datetime.now(timezone.utc).weekday() != EPIC_WEEKDAY:
+        before = len(giveaways)
+        giveaways = [(r, it) for r, it in giveaways
+                     if r != "Epic Games Store" or is_epic_mystery(it)]
+        if len(giveaways) != before:
+            print("[info] сегодня не четверг — обычные раздачи Epic пропущены")
+
     giveaways.sort(key=lambda x: x[1].get("published") or datetime(1970, 1, 1, tzinfo=timezone.utc),
                    reverse=True)
+
+    # Тизеры тайных раздач — в очередь в приоритете, до любых других постов.
+    # Дедупликация по записи ленты + дате: Epic каждый день кладёт в ленту
+    # новую mystery-запись — тизер выйдет на каждый день серии без повторов.
+    for it in mysteries:
+        pub = it.get("published")
+        day = (pub.strftime("%Y-%m-%d") if pub
+               else datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+        mkey = f"epic-mystery:{item_key(it)}:{day}"
+        if mkey not in seen:
+            queue.append(("Epic Games Store", "mystery", dict(it, _mkey=mkey)))
+            print("[info] обнаружена тайная раздача Epic — тизер в приоритете")
+
     for rubric, it in giveaways[:MAX_POSTS_PER_RUN]:
+        if rubric == "Epic Games Store" and is_epic_mystery(it):
+            continue  # mystery-запись — не раздача, публикуется как тизер выше
         queue.append((rubric, "giveaway", it))
 
     if not queue:
         print("[ok] новых раздач и скидок нет")
         return
 
-    # Скидки Steam — первыми
-    queue.sort(key=lambda x: 0 if x[0] == "Скидки Steam" else 1)
+    # Приоритет очереди: тизер тайной раздачи → скидки Steam → обычные раздачи
+    queue.sort(key=lambda x: {"mystery": 0, "deal": 1, "giveaway": 2}[x[1]])
 
     # --- Слот отложенной публикации (v5.6) ---
     # Считаем его один раз на прогон: все посты запуска уходят в один слот.
@@ -966,9 +1041,14 @@ def main():
         if kind == "deal":
             text = build_deal_post(rubric, obj)
             key = obj["key"]
+        elif kind == "mystery":
+            text = build_mystery_post(rubric, obj)
+            key = obj["_mkey"]
         else:
             key = item_key(obj)
         link = obj.get("link", "")
+        if kind == "mystery" and not link:
+            link = EPIC_FREE_GAMES_URL
 
         # --- статья → прямая ссылка на игру в магазине ---
         if kind == "giveaway" and link:
@@ -992,16 +1072,20 @@ def main():
                 if converted:
                     img_bytes = converted
 
+        # Тизер тайной раздачи обязан выйти до раскрытия — публикуем сразу,
+        # без отложки (раскрытие Epic как раз в вечерний слот).
+        pub_slot = None if kind == "mystery" else slot
+
         if dry_run:
             print("=" * 60)
             print(f"[RUBRIC] {rubric} ({kind})")
             print(text)
             print(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
             print(f"[IMAGE] {img_url if img_bytes else '(картинку найти не удалось)'}")
-            if slot is not None:
-                print(f"[info] (dry-run) пост ушёл бы в отложку на {slot.strftime('%d.%m %H:%M')} МСК")
+            if pub_slot is not None:
+                print(f"[info] (dry-run) пост ушёл бы в отложку на {pub_slot.strftime('%d.%m %H:%M')} МСК")
             else:
-                print("[info] (dry-run) пост вышел бы сразу (слот близко или отложка занята)")
+                print("[info] (dry-run) пост вышел бы сразу (тизер mystery либо слот близко/занят)")
             continue
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
@@ -1011,20 +1095,32 @@ def main():
         # При падении — запись НЕ помечается, раздача/скидка не теряются.
         try:
             pid, in_schedule = publish(token, group_id, text, link, photo_att,
-                                       publish_date=slot)
+                                       publish_date=pub_slot)
             seen.add(key)
             if in_schedule and sched_key:
                 seen.add(sched_key)  # слот на сегодня занят отложенным постом
             save_seen(seen)
             if in_schedule:
-                when = f" (выйдет {slot.strftime('%d.%m %H:%M')} МСК)"
+                when = f" (выйдет {pub_slot.strftime('%d.%m %H:%M')} МСК)"
             else:
                 when = " (запасной веткой, сразу)"
             print(f"[ok] пост #{pid} отправлен{when}: {obj.get('title', '')[:60]}")
-            # --- v5.11: дубль поста в Telegram (сбой не влияет на ВК) ---
+            # --- дубль поста в Telegram (сбой не влияет на ВК) ---
+            # notify_tg v2 понимает when (слот отложки) и button_url (кнопка
+            # «Забрать игру»); старая версия — просто текст с картинкой.
             try:
+                import inspect as _inspect
                 import notify_tg
-                notify_tg.send_post(text, image_url=img_url)
+                tg_kwargs = {"image_url": img_url}
+                try:
+                    sig = _inspect.signature(notify_tg.send_post)
+                    if "when" in sig.parameters:
+                        tg_kwargs["when"] = pub_slot
+                    if "button_url" in sig.parameters:
+                        tg_kwargs["button_url"] = link
+                except Exception:
+                    pass
+                notify_tg.send_post(text, **tg_kwargs)
             except Exception as _tg_e:
                 print(f"[tg] сбой отправки в Telegram (не критично): {_tg_e}")
         except Exception as e:
