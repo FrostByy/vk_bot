@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.6 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Раздачи: отдельные RSS-ленты LootScraper по платформам (Epic, GOG, Humble,
 Steam) + русскоязычная лента VGTimes + анонсы PlayStation Plus из рубричной
@@ -93,6 +93,11 @@ Steam → раздачи.
 1–2 секунды). Это снижает риск таймаута GitHub Actions и ускоряет
 реакцию на новые раздачи.
 
+Начиная с v5.13.7: отменён четверговый запрет для Epic Games. Теперь любые
+раздачи Epic (включая игры со скидкой 100%) публикуются сразу, как только
+появляются в ленте. Дедупликация через seen.json защищает от повторных
+постов об одной и той же игре.
+
 Если переменные VK_TOKEN / VK_GROUP_ID не заданы (локальный запуск),
 бот автоматически переходит в режим dry-run: только печать постов в консоль,
 без публикации.
@@ -129,15 +134,11 @@ from zoneinfo import ZoneInfo
 
 VK_API_VERSION = "5.199"
 UA = "Mozilla/5.0 (VK Giveaways Bot)"
-# Steam фильтрует «не-браузерных» клиентов: для запросов к магазину Steam
-# используем реалистичный заголовок Chrome.
 STEAM_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-# Куки возрастного фильтра Steam — с ними запрос выглядит как визит браузера
 STEAM_COOKIES = ("birthtime=568022401; lastagecheckage=1-January-1988; "
                  "wants_mature_content=1")
 
-# Ленты: (рубрика, адрес, тайм-аут в секундах).
 FEEDS = [
     ("Epic Games Store", "https://feed.eikowagenknecht.com/lootscraper_epic_game.xml", 40),
     ("GOG", "https://feed.eikowagenknecht.com/lootscraper_gog_game.xml", 40),
@@ -147,23 +148,19 @@ FEEDS = [
     ("PS Plus", "https://blog.playstation.com/category/ps-plus/feed/", 40),
 ]
 
-# Amazon Prime Gaming проверяем раз в неделю: раздачи там обновляются
-# ежемесячно, а лента тяжёлая — нет смысла мучить её каждый день.
 AMAZON_FEED = ("Amazon Prime Gaming",
                "https://feed.eikowagenknecht.com/lootscraper_amazon_game.xml", 180)
-AMAZON_WEEKDAY = 6  # 0 = понедельник ... 6 = воскресенье
+AMAZON_WEEKDAY = 6
 
-MAX_POSTS_PER_RUN = 1      # один «главный» пост (раздача) за запуск
-POST_DELAY_SECONDS = 0     # пауза между постами внутри запуска (при 1 посте не нужна)
-ONLY_FRESH_DAYS = 14       # игнорировать записи старше N дней
+MAX_POSTS_PER_RUN = 1
+POST_DELAY_SECONDS = 0
+ONLY_FRESH_DAYS = 14
 
 SEEN_FILE = "seen.json"
-HEALTH_FILE = "health.json"   # v5.13.3: см. update_health()
+HEALTH_FILE = "health.json"
 
-# --- Призыв в конце постов раздач (v5.7) ---
 CTA_TEXT = "Забрал? Плюсни 👍 — так я пойму, что постить чаще."
 
-# --- v5.12: различаем раздачу навсегда и бесплатные выходные ---
 FREE_WEEKEND_MARKERS = (
     "free weekend", "freeweekend", "free week",
     "временно бесплатн", "бесплатных выходных", "бесплатные выходные",
@@ -171,8 +168,7 @@ FREE_WEEKEND_MARKERS = (
 
 CTA_WEEKEND_TEXT = "Играешь на выходных? Плюсни 👍 — так я пойму, что постить чаще."
 
-# --- v5.13: Epic — четверги и тайные раздачи ---
-EPIC_WEEKDAY = 3        # 0 = понедельник ... 3 = четверг
+# --- Epic тайные раздачи ---
 MYSTERY_MARKERS = ("mystery game",)
 EPIC_FREE_GAMES_URL = "https://store.epicgames.com/en-US/free-games"
 
@@ -183,10 +179,10 @@ MYSTERY_BODY = (
 )
 MYSTERY_TAGS = "#тайнаяраздача #халява"
 
-# --- Отложенная публикация (v5.6) ---
-POST_HOUR = 19            # час публикации по Москве
-POST_MINUTE = 0           # минуты
-PUBLISH_SCHEDULED = True  # False = публиковать сразу
+# --- Отложенная публикация ---
+POST_HOUR = 19
+POST_MINUTE = 0
+PUBLISH_SCHEDULED = True
 SCHEDULE_TZ = "Europe/Moscow"
 SLOT_MARGIN_MINUTES = 10
 
@@ -196,11 +192,9 @@ STEAM_REGIONS = [
     ("Казахстан", "kz", "KZT"),
     ("США", "us", "USD"),
 ]
-STEAM_MIN_DISCOUNT = 70    # минимальная скидка, %
-STEAM_MAX_PER_RUN = 2      # максимум скидок Steam за один запуск
-
-# --- Фильтр качества скидок ---
-STEAM_MIN_RATING = 70      # минимальный % положительных отзывов
+STEAM_MIN_DISCOUNT = 70
+STEAM_MAX_PER_RUN = 2
+STEAM_MIN_RATING = 70
 
 BLOCK_WORDS = list()
 
@@ -437,7 +431,6 @@ def fetch_steam_rating(appid) -> tuple:
     return None, "", 0
 
 def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None):
-    # v5.13.6: параллельный сбор данных по регионам
     url_tpl = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
     
     def fetch_region(label, cc, cur):
@@ -985,7 +978,6 @@ def main():
         feeds.append(AMAZON_FEED)
         print("[info] сегодня воскресенье — проверяю и ленту Amazon (запас 3 мин)")
 
-    # v5.13.6: параллельный сбор лент
     def fetch_single_feed(rubric, url, tmo):
         return rubric, fetch_feed(url, timeout=tmo)
 
@@ -1010,17 +1002,6 @@ def main():
                 if need and not any(w in it["title"].lower() for w in need):
                     continue
                 raw.append((rubric, it, key))
-
-    mystery_active = any(r == "Epic Games Store" and is_epic_mystery(it)
-                         for r, it, _k in raw)
-
-    if raw and not mystery_active \
-            and datetime.now(timezone.utc).weekday() != EPIC_WEEKDAY:
-        before = len(raw)
-        raw = [(r, it, k) for r, it, k in raw
-               if r != "Epic Games Store" or is_epic_mystery(it)]
-        if len(raw) != before:
-            print("[info] сегодня не четверг — обычные раздачи Epic пропущены")
 
     giveaways = [(r, it) for r, it, k in raw if k not in seen]
 
