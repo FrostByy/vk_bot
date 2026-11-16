@@ -1,7 +1,7 @@
 # NOTES.md — шпаргалка проекта VK Giveaways Bot
 
 _Обновлено: 16.11.2026. Этот файл живёт в репозитории — git хранит каждую версию,
-потерять его больше нельзя. Актуальная версия бота: v5.13.4._
+потерять его больше нельзя. Актуальная версия бота: v5.13.5._
 
 ---
 
@@ -47,6 +47,7 @@ GitHub Actions — компьютер владельца может быть в�
 | `run_bot.bat` | Локальный запуск с переменными окружения |
 | `.github/workflows/vk_giveaways.yaml` | Workflow: расписание, запуск, ротация секрета, коммит seen.json |
 | `.github/workflows/healthcheck.yaml` | Workflow: cron `0 7 * * *` UTC (10:00 МСК) + workflow_dispatch |
+| `.github/workflows/ci.yaml` | CI: проверка синтаксиса и dry-run на каждый push (v5.13.5) |
 | `.gitignore` | Гигиена: `seen.json.bak`, `vk_refresh_new.txt`, `__pycache__/` не попадают в git |
 | `pkce.json` | Verifier последней PKCE-пары (секретом НЕ является, публиковать безопасно) |
 | `seen.json` | База опубликованного; коммитится обратно после каждого прогона |
