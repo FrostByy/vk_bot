@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-notify_tg.py — дубль постов бота в Telegram-канал (v5.11) и алерты (v5.13.10).
-
-Требует переменные окружения (в Actions — из GitHub Secrets):
-  TG_TOKEN      — токен бота от @BotFather
-  TG_CHAT_ID    — @имя_канала (публичный) или числовой ID (приватный)
-  TG_ADMIN_ID   — (опционально) ID админа для технических алертов.
-                  Если не задан, алерты уйдут в TG_CHAT_ID.
-
-v5.13.10: добавлена функция send_alert() для отправки технических ошибок.
-"""
+"""notify_tg.py — дубль постов бота в Telegram-канал (v5.11) и алерты (v5.13.10)."""
 
 import os
 import sys
 import json
 import time
+import uuid
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -23,17 +14,13 @@ import urllib.parse
 TG_API_URL = "https://api.telegram.org/bot{token}/{method}"
 CAPTION_LIMIT = 1024
 
-
 def _env(name: str) -> str:
     return (os.environ.get(name) or "").strip()
-
 
 def configured() -> bool:
     return bool(_env("TG_TOKEN") and _env("TG_CHAT_ID"))
 
-
 def _call(method: str, chat_id: str, params: dict) -> bool:
-    """POST к Telegram Bot API. True — метод отработал без ошибки."""
     params["chat_id"] = chat_id
     for attempt in range(1, 4):
         req = urllib.request.Request(
@@ -65,54 +52,61 @@ def _call(method: str, chat_id: str, params: dict) -> bool:
             return False
     return False
 
+def _upload_photo_bytes(image_bytes: bytes, caption: str) -> bool:
+    """Отправляет локальный файл в Telegram (multipart/form-data)."""
+    boundary = "----WebKitFormBoundary" + uuid.uuid4().hex
+    body = []
+    # Добавляем chat_id
+    body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{_env('TG_CHAT_ID')}\r\n".encode())
+    # Добавляем подпись (если есть)
+    if caption:
+        body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:CAPTION_LIMIT]}\r\n".encode())
+    # Добавляем файл
+    body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode())
+    body.append(image_bytes)
+    body.append(f"\r\n--{boundary}--\r\n".encode())
+    
+    data = b"".join(body)
+    req = urllib.request.Request(
+        TG_API_URL.format(token=_env("TG_TOKEN"), method="sendPhoto"),
+        data=data,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            resp = json.loads(r.read())
+        if not resp.get("ok"):
+            print(f"[tg] sendPhoto: ошибка API: {resp.get('description')}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[tg] sendPhoto (файл): сбой {e}")
+        return False
 
 def send_alert(text: str) -> bool:
-    """Отправляет технический алерт (ошибка, падение).
-    Идет в TG_ADMIN_ID, если задан. Иначе в TG_CHAT_ID."""
-    if not _env("TG_TOKEN"):
-        return False
+    if not _env("TG_TOKEN"): return False
     admin_id = _env("TG_ADMIN_ID") or _env("TG_CHAT_ID")
-    if not admin_id:
-        return False
+    if not admin_id: return False
     print(f"[tg] отправка алерта...")
     return _call("sendMessage", admin_id, {"text": text[:4000]})
-
 
 def send_message(text: str) -> bool:
     return _call("sendMessage", _env("TG_CHAT_ID"), {"text": text})
 
-
-def send_photo(photo_url: str, caption: str = "") -> bool:
-    params = {"photo": photo_url}
-    if caption:
-        params["caption"] = caption[:CAPTION_LIMIT]
-    return _call("sendPhoto", _env("TG_CHAT_ID"), params)
-
-
-def send_post(text: str, image_url: str = "") -> bool:
-    if not configured():
-        print("[tg] TG_TOKEN или TG_CHAT_ID не заданы — дубль не отправлен.")
-        return False
+def send_post(text: str, image_bytes: bytes = None, image_url: str = "") -> bool:
+    if not configured(): return False
+    if image_bytes:
+        if _upload_photo_bytes(image_bytes, caption=text):
+            print("[tg] пост отправлен в Telegram (файл + подпись)")
+            return True
+        print("[tg] sendPhoto (файл) не удался — пробую текстом")
+        
     if image_url and len(text) <= CAPTION_LIMIT:
-        if send_photo(image_url, caption=text):
-            print("[tg] пост отправлен в Telegram (фото + подпись)")
+        if _call("sendPhoto", _env("TG_CHAT_ID"), {"photo": image_url, "caption": text}):
+            print("[tg] пост отправлен в Telegram (URL + подпись)")
             return True
-    if image_url:
-        ok_photo = send_photo(image_url)
-        ok_text = send_message(text)
-        if ok_photo or ok_text:
-            print("[tg] пост отправлен в Telegram (фото и/или текст)")
-            return True
-        return False
+            
     if send_message(text):
         print("[tg] пост отправлен в Telegram (текст)")
         return True
     return False
-
-
-if __name__ == "__main__":
-    text = " ".join(sys.argv[1:]).strip() or "тест поста в Telegram"
-    if not configured():
-        print("[tg] TG_TOKEN или TG_CHAT_ID не заданы")
-    else:
-        send_post(text)

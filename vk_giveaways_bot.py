@@ -538,6 +538,69 @@ def to_jpeg(data: bytes) -> bytes:
         print(f"[warn] конвертация в JPEG не удалась: {e}")
         return b""
 
+def brand_image(img_bytes: bytes, title: str, discount_text: str) -> bytes:
+    """Накладывает брендинг на картинку. При ошибке возвращает оригинал."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        
+        img = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+        width, height = img.size
+
+        # 1. Градиент снизу
+        overlay = Image.new('RGBA', img.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        draw.rectangle([(0, height - 80), (width, height)], fill=(0, 0, 0, 180))
+        img = Image.alpha_composite(img, overlay)
+
+        try:
+            font_big = ImageFont.truetype("font.ttf", 45)
+            font_small = ImageFont.truetype("font.ttf", 26)
+        except Exception:
+            font_big = ImageFont.load_default()
+            font_small = ImageFont.load_default()
+
+        draw = ImageDraw.Draw(img)
+        
+        # 2. Плашка скидки (если есть)
+        if discount_text:
+            # Рисуем закругленную плашку (примерная ширина 140)
+            draw.rounded_rectangle([(20, 20), (160, 80)], radius=10, fill=(220, 20, 20, 255), outline=(255, 255, 255, 255), width=3)
+            draw.text((35, 23), discount_text, font=font_big, fill=(255, 255, 255, 255))
+        
+        # 3. Логотип
+        try:
+            logo = Image.open("logo.png").convert("RGBA")
+            logo_size = (80, 80)
+            logo = logo.resize(logo_size, Image.Resampling.LANCZOS)
+            mask = Image.new('L', logo_size, 0)
+            draw_mask = ImageDraw.Draw(mask)
+            draw_mask.ellipse((0, 0) + logo_size, fill=255)
+            logo_x = width - logo_size[0] - 20
+            logo_y = 20
+            img.paste(logo, (logo_x, logo_y), mask=mask)
+            draw.ellipse([(logo_x, logo_y), (logo_x + logo_size[0], logo_y + logo_size[1])], outline=(255, 255, 255, 200), width=2)
+        except Exception as e:
+            pass # Если лого нет — просто пропускаем
+
+        # 4. Название игры
+        clean_title_text = clean_title(title)
+        # Обрезаем, если слишком длинное
+        if len(clean_title_text) > 40: 
+            clean_title_text = clean_title_text[:37] + "..."
+            
+        draw.text((21, height - 54), clean_title_text, font=font_small, fill=(0, 0, 0, 150)) # Тень
+        draw.text((20, height - 55), clean_title_text, font=font_small, fill=(255, 255, 255, 255))
+
+        # Сохраняем обратно в байты
+        out_buf = io.BytesIO()
+        img.convert("RGB").save(out_buf, "JPEG", quality=90)
+        print("[ok] картинка забрендирована")
+        return out_buf.getvalue()
+        
+    except Exception as e:
+        print(f"[warn] брендинг картинки не удался: {e}")
+        return img_bytes
+
 def download_image(url: str, referer: str, attempts: int = 2) -> bytes:
     for n in range(1, attempts + 1):
         try:
@@ -1035,7 +1098,7 @@ def main():
         if kind == "giveaway":
             text = build_post(rubric, obj)
 
-        img_url = obj.get("image_url", "")
+            img_url = obj.get("image_url", "")
         if not img_url and link:
             img_url = fetch_page_image(link)
         img_bytes = b""
@@ -1045,6 +1108,16 @@ def main():
                 converted = to_jpeg(img_bytes)
                 if converted:
                     img_bytes = converted
+                    
+                    # --- v5.13.13: Брендинг картинки ---
+                    discount_text = ""
+                    if kind == "deal":
+                        discount_text = f"-{obj['pct']}%"
+                    elif kind in ("giveaway", "mystery"):
+                        discount_text = "FREE"
+                        
+                    img_bytes = brand_image(img_bytes, obj.get("title", ""), discount_text)
+                    # -----------------------------------
                 else:
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
@@ -1080,9 +1153,9 @@ def main():
             print(f"[ok] пост #{pid} отправлен{when}: {obj.get('title', '')[:60]}")
             try:
                 import inspect as _inspect
-                # ИСПРАВЛЕНО: Убрана кириллическая Ф (было notify_tgФ)
                 import notify_tg
-                tg_kwargs = {"image_url": img_url}
+                # Передаем байты, если картинка есть, иначе URL
+                tg_kwargs = {"image_bytes": img_bytes if img_bytes else None, "image_url": img_url}
                 try:
                     sig = _inspect.signature(notify_tg.send_post)
                     if "when" in sig.parameters:
