@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
 """Тесты для бота (v5.13.11). Проверяем самые хрупкие функции."""
-import pytest
+import datetime
+from unittest.mock import patch
 import vk_giveaways_bot as bot
 
-def test_extract_deadline():
+@patch('vk_giveaways_bot.datetime')
+def test_extract_deadline(mock_datetime):
+    # "Замораживаем" время на 1 ноября 2026 года, чтобы 15 ноября было в будущем
+    mock_datetime.now.return_value = datetime.datetime(2026, 11, 1, tzinfo=datetime.timezone.utc)
+    
     # Проверяем, что русские даты парсятся
     assert "15 ноября" in bot.extract_deadline("Раздача идет до 15 ноября")
     # Проверяем ISO-даты (2026-11-20)
