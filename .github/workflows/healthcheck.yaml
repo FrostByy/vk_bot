@@ -26,4 +26,5 @@ jobs:
         env:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           VK_ADMIN_ID: ${{ secrets.VK_ADMIN_ID }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
         run: python healthcheck.py

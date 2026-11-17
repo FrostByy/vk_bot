@@ -1214,6 +1214,11 @@ def main():
             print(f"[err] пост не опубликован: {e}")
             print("[info] запись НЕ добавлена в seen.json — "
                   "бот попробует снова на следующем прогоне")
+            try:
+                import notify_tg
+                notify_tg.send_alert(f"❌ Ошибка публикации поста\n\n{obj.get('title', '')}\n\n{e}")
+            except Exception:
+                pass
         if POST_DELAY_SECONDS:
             time.sleep(POST_DELAY_SECONDS)
 
@@ -1224,6 +1229,11 @@ if __name__ == "__main__":
         try:
             import notify_vk
             notify_vk.alert_crash(_e)
+        except Exception:
+            pass
+        try:
+            import notify_tg
+            notify_tg.send_alert(f"🚨 БОТ УПАЛ\n\n{type(_e).__name__}: {_e}")
         except Exception:
             pass
         raise

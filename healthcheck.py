@@ -7,24 +7,11 @@
   - если last_run старше MAX_RUN_AGE_HOURS — алерт «cron сломан»;
   - если last_post старше MAX_POST_AGE_DAYS — алерт «бот молчит».
 
-Алерт уходит в личку админу ВК (VK_TOKEN / VK_ADMIN_ID).
-
-Self-contained: НЕ зависит от notify_vk.py — чтобы алерт дошёл, даже если
-основной код бота сломан полностью. Это принципиально: health-check не
-должен падать вместе с тем, что он проверяет.
-
-v5.13.4: добавлены повторные попытки при отправке алерта (сеть, 6, 10).
+Алерт уходит в личку админу ВК (VK_TOKEN / VK_ADMIN_ID) и дублируется в Telegram (v5.13.10).
 
 Exit code:
   0 — всё в порядке (или health.json отсутствует — первый запуск);
   1 — есть проблема (алерт отправлен или не смог отправиться).
-
-Переменные окружения:
-  VK_TOKEN     — ключ доступа сообщества (для messages.send)
-  VK_ADMIN_ID  — числовой ID админа для алертов
-
-Запуск:
-  python healthcheck.py
 """
 import json
 import os
@@ -46,9 +33,7 @@ MAX_POST_AGE_DAYS = 3
 
 
 def vk_send(token: str, peer_id: int, message: str) -> bool:
-    """Отправляет сообщение в личку админу от имени сообщества.
-    Возвращает True при успехе, False при любой ошибке (не бросает).
-    Ретраит сетевые ошибки и VK коды 6/10."""
+    """Отправляет сообщение в личку админу от имени сообщества."""
     params = {
         "access_token": token,
         "v": VK_API_VERSION,
@@ -151,8 +136,6 @@ def main() -> int:
     # --- last_post: бот публикует? ---
     last_post = parse_dt(data.get("last_post", ""))
     if last_post is None:
-        # Если бот только что поставлен и ещё ни разу не постил —
-        # это нормально. Но если last_run есть и старше суток — подозрительно.
         if last_run and (now - last_run) > timedelta(hours=MAX_RUN_AGE_HOURS):
             problems.append(
                 "⚠️ HEALTH: в health.json нет last_post, хотя бот уже сутки "
@@ -193,11 +176,20 @@ def main() -> int:
         return 1
 
     body = "\n\n".join(problems)
-    ok = vk_send(token, admin_id, body)
-    if ok:
+    
+    ok_vk = vk_send(token, admin_id, body)
+    if ok_vk:
         print("[ok] алерт отправлен в ВК")
     else:
-        print("[err] не удалось отправить алерт", file=sys.stderr)
+        print("[err] не удалось отправить алерт в ВК", file=sys.stderr)
+
+    # v5.13.10: дублируем алерт в Telegram
+    try:
+        import notify_tg
+        notify_tg.send_alert("🚨 HEALTH CHECK\n\n" + body)
+    except Exception as e:
+        print(f"[warn] не удалось отправить алерт в Telegram: {e}")
+
     return 1
 
 
