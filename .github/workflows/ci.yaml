@@ -1,7 +1,5 @@
 name: CI
 
-# Запускается на каждый пуш и пулл-реквест в ветку main.
-# Цель — поймать ошибки до того, как они уйдут в бой.
 on:
   push:
     branches: [ "main", "master" ]
@@ -27,11 +25,12 @@ jobs:
         pip install -r requirements.txt
 
     - name: Check syntax (py_compile)
-      # Проверяем, что во всех .py файлах нет синтаксических ошибок
       run: |
         python -m py_compile vk_giveaways_bot.py vk_refresh_launcher.py get_token.py notify_vk.py notify_tg.py healthcheck.py diag.py
 
+    - name: Run Tests (pytest)
+      run: |
+        pytest test_bot.py -v
+
     - name: Dry run bot
-      # Запускаем бота без токенов. Он уйдёт в dry-run, скачает ленты 
-      # и проверит все внутренние функции на лету.
       run: python vk_giveaways_bot.py --dry-run
