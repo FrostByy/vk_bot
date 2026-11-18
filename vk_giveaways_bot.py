@@ -1095,12 +1095,14 @@ def main():
                 print(f"[ok] ссылка на игру в магазине: {game_link[:90]}")
                 link = game_link
                 obj = dict(obj, link=game_link)
-        if kind == "giveaway":
-            text = build_post(rubric, obj)
+                if kind == "giveaway":
+                 text = build_post(rubric, obj)
 
-            img_url = obj.get("image_url", "")
+        # --- БЛОК КАРТИНОК (НАЧАЛО) ---
+        img_url = obj.get("image_url", "")  # <--- ВОТ ЭТА СТРОКА БЫЛА УДАЛЕНА!
         if not img_url and link:
             img_url = fetch_page_image(link)
+            
         img_bytes = b""
         if img_url:
             img_bytes = download_image(img_url, link)
@@ -1109,18 +1111,17 @@ def main():
                 if converted:
                     img_bytes = converted
                     
-                    # --- v5.13.13: Брендинг картинки ---
+                    # Брендинг
                     discount_text = ""
                     if kind == "deal":
                         discount_text = f"-{obj['pct']}%"
                     elif kind in ("giveaway", "mystery"):
                         discount_text = "FREE"
-                        
                     img_bytes = brand_image(img_bytes, obj.get("title", ""), discount_text)
-                    # -----------------------------------
                 else:
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
+        # --- БЛОК КАРТИНОК (КОНЕЦ) ---
 
         pub_slot = None if kind == "mystery" else slot
 
