@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.14 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.15 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.13.14: добавлен парсинг itch.io с жесткими фильтрами.
-Бот отсеивает ассеты, шаблоны, NSFW и публикует только реальные игры,
-которые стали временно бесплатными (100% off / giveaway).
+Начиная с v5.13.15: внедрен «умный фильтр» скидок (Smart Discount).
+Базовый порог снижен до 50%, но скидки 50-60% проходят только для игр
+с высоким рейтингом (90%+ и 80%+). Для остальных порог остается 70%.
 """
 
 import os
@@ -89,7 +89,8 @@ STEAM_REGIONS = [
     ("Казахстан", "kz", "KZT"),
     ("США", "us", "USD"),
 ]
-STEAM_MIN_DISCOUNT = 70
+# v5.13.15: Базовый порог снижен до 50%. Умный фильтр отсеет остальное.
+STEAM_MIN_DISCOUNT = 50
 STEAM_MAX_PER_RUN = 2
 STEAM_MIN_RATING = 70
 
@@ -445,12 +446,31 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None, 
             continue
 
         rating_pct, rating_desc, n_reviews = fetch_steam_rating(appid, cache)
-        if rating_pct is not None and rating_pct < STEAM_MIN_RATING:
-            print(f"[skip] {g['title']}: рейтинг {rating_pct}% — "
-                  f"ниже порога {STEAM_MIN_RATING}%")
+        
+        # v5.13.15: «Умный фильтр» скидок (Smart Discount)
+        # Если рейтинг неизвестен, требуем старые надежные 70%.
+        min_required_discount = 70
+        
+        if rating_pct is not None:
+            if rating_pct < STEAM_MIN_RATING:
+                print(f"[skip] {g['title']}: рейтинг {rating_pct}% — "
+                      f"ниже порога {STEAM_MIN_RATING}%")
+                continue
+            
+            # Если игра шедевральная, снижаем планку скидки
+            if rating_pct >= 90:
+                min_required_discount = 50
+            elif rating_pct >= 80:
+                min_required_discount = 60
+                
+        if g["pct_max"] < min_required_discount:
+            print(f"[skip] {g['title']}: скидка {g['pct_max']}% ниже планки "
+                  f"{min_required_discount}% для рейтинга {rating_pct}%")
             continue
+
         if rating_pct is None:
-            print(f"[info] {g['title']}: рейтинг не получен — публикую без проверки")
+            print(f"[info] {g['title']}: рейтинг не получен — публикую без проверки (скидка {g['pct_max']}%)")
+            
         out.append({
             "title": g["title"],
             "link": f"https://store.steampowered.com/app/{appid}/",
@@ -460,12 +480,12 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None, 
             "key": key,
             "pct": g["pct_max"],
         })
+    # Сортируем по размеру скидки
     out.sort(key=lambda d: d["pct"], reverse=True)
     out = out[:limit]
     if out:
         print(f"[ok] Steam скидок к публикации: {len(out)}")
     return out
-
 
 # ============================ Картинки ============================
 
@@ -542,14 +562,11 @@ def to_jpeg(data: bytes) -> bytes:
         return b""
 
 def brand_image(img_bytes: bytes, title: str, discount_text: str) -> bytes:
-    """Накладывает брендинг на картинку. При ошибке возвращает оригинал."""
     try:
         from PIL import Image, ImageDraw, ImageFont
-        
         img = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
         width, height = img.size
 
-        # 1. Градиент снизу
         overlay = Image.new('RGBA', img.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         draw.rectangle([(0, height - 80), (width, height)], fill=(0, 0, 0, 180))
@@ -564,13 +581,10 @@ def brand_image(img_bytes: bytes, title: str, discount_text: str) -> bytes:
 
         draw = ImageDraw.Draw(img)
         
-        # 2. Плашка скидки (если есть)
         if discount_text:
-            # Рисуем закругленную плашку (примерная ширина 140)
             draw.rounded_rectangle([(20, 20), (160, 80)], radius=10, fill=(220, 20, 20, 255), outline=(255, 255, 255, 255), width=3)
             draw.text((35, 23), discount_text, font=font_big, fill=(255, 255, 255, 255))
         
-        # 3. Логотип
         try:
             logo = Image.open("logo.png").convert("RGBA")
             logo_size = (80, 80)
@@ -582,24 +596,20 @@ def brand_image(img_bytes: bytes, title: str, discount_text: str) -> bytes:
             logo_y = 20
             img.paste(logo, (logo_x, logo_y), mask=mask)
             draw.ellipse([(logo_x, logo_y), (logo_x + logo_size[0], logo_y + logo_size[1])], outline=(255, 255, 255, 200), width=2)
-        except Exception as e:
-            pass # Если лого нет — просто пропускаем
+        except Exception:
+            pass
 
-        # 4. Название игры
         clean_title_text = clean_title(title)
-        # Обрезаем, если слишком длинное
         if len(clean_title_text) > 40: 
             clean_title_text = clean_title_text[:37] + "..."
             
-        draw.text((21, height - 54), clean_title_text, font=font_small, fill=(0, 0, 0, 150)) # Тень
+        draw.text((21, height - 54), clean_title_text, font=font_small, fill=(0, 0, 0, 150))
         draw.text((20, height - 55), clean_title_text, font=font_small, fill=(255, 255, 255, 255))
 
-        # Сохраняем обратно в байты
         out_buf = io.BytesIO()
         img.convert("RGB").save(out_buf, "JPEG", quality=90)
         print("[ok] картинка забрендирована")
         return out_buf.getvalue()
-        
     except Exception as e:
         print(f"[warn] брендинг картинки не удался: {e}")
         return img_bytes
@@ -612,8 +622,7 @@ def download_image(url: str, referer: str, attempts: int = 2) -> bytes:
                 "Referer": referer or "https://www.google.com/",
             })
             if len(data) < 2000:
-                print(f"[warn] картинка подозрительно мала ({len(data)} байт) "
-                      f"— попытка {n}/{attempts}")
+                print(f"[warn] картинка подозрительно мала ({len(data)} байт) — попытка {n}/{attempts}")
             else:
                 return data
         except Exception as e:
@@ -673,20 +682,17 @@ def vk_api(method: str, token: str, max_attempts: int = 3, **params):
                 err_code = err.get("error_code")
                 err_msg = err.get("error_msg", str(err))
                 if err_code in (6, 10) and attempt < max_attempts:
-                    print(f"[warn] VK API {method}: {err_msg} (код {err_code}) — "
-                          f"повтор {attempt}/{max_attempts}")
+                    print(f"[warn] VK API {method}: {err_msg} (код {err_code}) — повтор {attempt}/{max_attempts}")
                     time.sleep(2 ** attempt)
                     continue
                 raise RuntimeError(err_msg)
             return resp["response"]
         except (urllib.error.URLError, TimeoutError) as e:
             if method == "wall.post" and "timed out" in str(e).lower():
-                print(f"[warn] VK API {method}: таймаут — пост мог выйти, "
-                      f"повтор опасен")
+                print(f"[warn] VK API {method}: таймаут — пост мог выйти, повтор опасен")
                 raise
             if attempt < max_attempts:
-                print(f"[warn] VK API {method}: сбой сети ({e}) — "
-                      f"повтор {attempt}/{max_attempts}")
+                print(f"[warn] VK API {method}: сбой сети ({e}) — повтор {attempt}/{max_attempts}")
                 time.sleep(2 ** attempt)
                 continue
             raise
@@ -897,11 +903,9 @@ def _migrate_seen(seen: set) -> set:
         cleaned.add(k)
 
     if steam_changed:
-        print(f"[info] seen.json: миграция ключей Steam {steam_changed} шт. "
-              f"(steam:appid:pct → steam:appid)")
+        print(f"[info] seen.json: миграция ключей Steam {steam_changed} шт. (steam:appid:pct → steam:appid)")
     if sched_dropped:
-        print(f"[info] seen.json: удалено устаревших __sched:* ключей: "
-              f"{sched_dropped}")
+        print(f"[info] seen.json: удалено устаревших __sched:* ключей: {sched_dropped}")
     return cleaned
 
 def load_seen(write_fix: bool = True) -> set:
@@ -938,8 +942,7 @@ def save_seen(seen: set):
             json.dump(sorted(seen), f, ensure_ascii=False)
         os.replace(tmp, SEEN_FILE)
     except Exception as e:
-        print(f"[warn] seen.json НЕ сохранён: {e} — отмеченные записи "
-              f"появятся в очереди на следующем прогоне")
+        print(f"[warn] seen.json НЕ сохранён: {e} — отмеченные записи появятся в очереди на следующем прогоне")
 
 def item_key(item: dict) -> str:
     return item.get("link") or item.get("title", "")
@@ -978,8 +981,7 @@ def main():
 
     if not token or not group_id:
         if not dry_run:
-            print("[warn] VK_TOKEN/VK_GROUP_ID не заданы — включаю dry-run "
-                  "(посты только в консоль, публикация не выполняется)")
+            print("[warn] VK_TOKEN/VK_GROUP_ID не заданы — включаю dry-run (посты только в консоль, публикация не выполняется)")
         dry_run = True
 
     if not dry_run:
@@ -1113,11 +1115,9 @@ def main():
                 link = game_link
                 obj = dict(obj, link=game_link)
 
-        # ИСПРАВЛЕНО: build_post вызывается ЗДЕСЬ, вне if game_link
         if kind == "giveaway":
             text = build_post(rubric, obj)
 
-        # --- БЛОК КАРТИНОК (НАЧАЛО) ---
         img_url = obj.get("image_url", "")
         if not img_url and link:
             img_url = fetch_page_image(link)
@@ -1130,7 +1130,6 @@ def main():
                 if converted:
                     img_bytes = converted
                     
-                    # Брендинг
                     discount_text = ""
                     if kind == "deal":
                         discount_text = f"-{obj['pct']}%"
@@ -1140,7 +1139,6 @@ def main():
                 else:
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
-        # --- БЛОК КАРТИНОК (КОНЕЦ) ---
 
         pub_slot = None if kind == "mystery" else slot
 
@@ -1161,7 +1159,6 @@ def main():
             pid, in_schedule = publish(token, group_id, text, link, photo_att,
                                        publish_date=pub_slot)
             seen.add(key)
-            # ИСПРАВЛЕНО: Блокируем слот, даже если вышла запасная ветка
             if pub_slot is not None and sched_key:
                 seen.add(sched_key) 
             save_seen(seen)
@@ -1174,7 +1171,6 @@ def main():
             try:
                 import inspect as _inspect
                 import notify_tg
-                # Передаем байты, если картинка есть, иначе URL
                 tg_kwargs = {"image_bytes": img_bytes if img_bytes else None, "image_url": img_url}
                 try:
                     sig = _inspect.signature(notify_tg.send_post)
@@ -1189,8 +1185,7 @@ def main():
                 print(f"[tg] сбой отправки в Telegram (не критично): {_tg_e}")
         except Exception as e:
             print(f"[err] пост не опубликован: {e}")
-            print("[info] запись НЕ добавлена в seen.json — "
-                  "бот попробует снова на следующем прогоне")
+            print("[info] запись НЕ добавлена в seen.json — бот попробует снова на следующем прогоне")
             try:
                 import notify_tg
                 notify_tg.send_alert(f"❌ Ошибка публикации поста\n\n{obj.get('title', '')}\n\n{e}")
