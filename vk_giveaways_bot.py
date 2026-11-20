@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.12 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.14 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.13.12: исправлена опечатка в импорте notify_tg (была кириллица).
-Исправлена блокировка слота отложки: если пост вышел запасной веткой из-за
-ошибки картинки, слот на сегодня все равно считается занятым, чтобы бот
-не публиковал второй пост сразу же.
+Начиная с v5.13.14: добавлен парсинг itch.io с жесткими фильтрами.
+Бот отсеивает ассеты, шаблоны, NSFW и публикует только реальные игры,
+которые стали временно бесплатными (100% off / giveaway).
 """
 
 import os
@@ -39,6 +38,7 @@ STEAM_COOKIES = ("birthtime=568022401; lastagecheckage=1-January-1988; "
 
 FEEDS = [
     ("Epic Games Store", "https://feed.eikowagenknecht.com/lootscraper_epic_game.xml", 40),
+    ("itch.io", "https://feed.eikowagenknecht.com/lootscraper_itch_game.xml", 40),
     ("GOG", "https://feed.eikowagenknecht.com/lootscraper_gog_game.xml", 40),
     ("Humble", "https://feed.eikowagenknecht.com/lootscraper_humble_game.xml", 40),
     ("Steam", "https://feed.eikowagenknecht.com/lootscraper_steam_game.xml", 40),
@@ -102,6 +102,7 @@ RUBRIC_FILTERS = {
 
 EMOJI = {
     "Epic Games Store": "🎁",
+    "itch.io": "🕹️",
     "Epic Mobile (Android)": "📱",
     "Epic Mobile (iOS)": "📱",
     "GOG": "🎁",
@@ -494,6 +495,7 @@ STORE_LINK_PATTERNS = [
     r'https?://(?:www\.)?gog\.com/[^\s"\'<>()]+',
     r'https?://(?:www\.)?humblebundle\.com/(?:games|store|bundle)/[^\s"\'<>()]+',
     r'https?://store\.playstation\.com/[^\s"\'<>()]+',
+    r'https?://[^\s"\'<>()]*itch\.io/[^\s"\'<>()]+',
 ]
 
 GENERIC_STORE_LINKS = (
@@ -504,6 +506,7 @@ GENERIC_STORE_LINKS = (
 STORE_DOMAINS = (
     "store.epicgames.com", "store.steampowered.com",
     "gog.com", "humblebundle.com", "store.playstation.com",
+    "itch.io",
 )
 
 def find_store_link(article_url: str) -> str:
@@ -1024,6 +1027,20 @@ def main():
                         continue
                 if any(w in (it["title"] + it["summary"]).lower() for w in BLOCK_WORDS):
                     continue
+                
+                # v5.13.14: Жесткий фильтр для itch.io
+                if rubric == "itch.io":
+                    text_lower = (it["title"] + " " + it["summary"]).lower()
+                    # 1. Публикуем только то, что похоже на раздачу
+                    is_giveaway = any(w in text_lower for w in ["100% off", "free", "giveaway", "бесплатно", "халява", "раздача", "temporarily free"])
+                    if not is_giveaway:
+                        continue
+                    # 2. Отсекаем шлак (ассеты, музыку, шаблоны, NSFW)
+                    junk_words = ["asset", "template", "tileset", "sfx", "soundtrack", "nsfw", "adult", "18+", "game jam", "bundle", "tool", "plugin", "script", "source code", "texture", "3d model", "sprites", "art pack", "sprite"]
+                    if any(w in text_lower for w in junk_words):
+                        print(f"[skip itch.io] отсеян мусор: {it['title'][:50]}")
+                        continue
+
                 need = RUBRIC_FILTERS.get(rubric)
                 if need and not any(w in it["title"].lower() for w in need):
                     continue
@@ -1095,11 +1112,13 @@ def main():
                 print(f"[ok] ссылка на игру в магазине: {game_link[:90]}")
                 link = game_link
                 obj = dict(obj, link=game_link)
-                if kind == "giveaway":
-                 text = build_post(rubric, obj)
+
+        # ИСПРАВЛЕНО: build_post вызывается ЗДЕСЬ, вне if game_link
+        if kind == "giveaway":
+            text = build_post(rubric, obj)
 
         # --- БЛОК КАРТИНОК (НАЧАЛО) ---
-        img_url = obj.get("image_url", "")  # <--- ВОТ ЭТА СТРОКА БЫЛА УДАЛЕНА!
+        img_url = obj.get("image_url", "")
         if not img_url and link:
             img_url = fetch_page_image(link)
             
