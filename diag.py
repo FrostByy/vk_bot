@@ -1,23 +1,24 @@
 # -*- coding: utf-8 -*-
-"""Диагностика VK Giveaways Bot: почему dry-run не находит раздач/скидок.
-
-Не для прода — запускать локально, когда бот пишет «новых нет», а в лентах
-есть свежие записи. Печатает:
-
-  - статистику seen.json в разрезе префиксов ключей;
-  - расшифровку Steam specials по всем регионам: final=0, in_seen (по
-    старому и новому ключу), готовность к публикации;
-  - первые 10 записей каждой ленты с причиной пропуска.
-
-Запуск:
-    python diag.py
+"""
+diag.py — локальная диагностика VK Giveaways Bot.
+Печатает:
+  1) статистику по bot.db / seen.json;
+  2) расшифровку Steam specials по регионам (кто прошёл бы фильтры и почему);
+  3) первые 10 записей каждой ленты с причиной пропуска.
+Не для прода: запускать локально (python diag.py).
 """
 import json
 import os
+import sqlite3
 from collections import Counter
 from datetime import datetime, timezone, timedelta
 
 import vk_giveaways_bot as bot
+
+# Детектор mystery и прочие имена в новых версиях могли переименоваться —
+# diag не должен падать из-за этого, достаём аккуратно.
+MYSTERY_FN = getattr(bot, "is_epic_mystery", None)
+EPIC_RUBRIC = "Epic Games Store"
 
 
 def section(title):
@@ -27,96 +28,141 @@ def section(title):
 
 
 def diag_seen():
-    section("seen.json")
-    if not os.path.exists(bot.SEEN_FILE):
-        print("файла нет — база пустая")
-        return set()
-    try:
-        with open(bot.SEEN_FILE, encoding="utf-8") as f:
-            seen = set(json.load(f))
-    except Exception as e:
-        print(f"не читается: {e}")
+    section("bot.db / seen.json")
+    seen = set()
+    if os.path.exists("bot.db"):
+        try:
+            conn = sqlite3.connect("bot.db")
+            cursor = conn.cursor()
+            cursor.execute("SELECT key FROM seen")
+            seen = set(row[0] for row in cursor.fetchall())
+            conn.close()
+            print("источник: bot.db")
+        except Exception as e:
+            print(f"bot.db не читается: {e}")
+    if not seen and os.path.exists("seen.json"):
+        try:
+            with open("seen.json", encoding="utf-8") as f:
+                seen = set(json.load(f))
+            print("источник: seen.json")
+        except Exception as e:
+            print(f"seen.json не читается: {e}")
+    if not seen:
+        print("база пустая — все записи лент пройдут как новые")
         return set()
     print(f"всего ключей: {len(seen)}")
     for prefix, n in Counter(
             (k.split(":")[0] if ":" in k else "{url}") for k in seen
     ).most_common():
         print(f"  {prefix}: {n}")
-    steam_keys = sorted(k for k in seen if k.startswith("steam:"))
-    if steam_keys:
-        old_fmt = [k for k in steam_keys if len(k.split(":")) == 3]
-        print(f"\nSteam-ключи: {len(steam_keys)} (старого формата appid:pct: {len(old_fmt)})")
-        for k in steam_keys[:15]:
-            print(f"  {k}")
     return seen
 
 
 def diag_steam(seen):
-    section("Steam specials")
-    for label, cc, cur in bot.STEAM_REGIONS:
-        url = f"https://store.steampowered.com/api/featuredcategories?cc={cc}&l=russian"
+    section("Steam specials (расшифровка)")
+    print(f"порог скидки: {bot.STEAM_MIN_DISCOUNT}%  "
+          f"(умный фильтр v5.13.15 может ужесточать порог по рейтингу)")
+    if not seen:
+        print("seen пуст — все игры пройдут как новые")
+    # Кэш рейтингов — только чтобы показать известный рейтинг. Каскад запросов
+    # из diag не запускаем: диагностика не должна долбить Steam запросами.
+    cache = {}
+    if os.path.exists("ratings_cache.json"):
         try:
-            data = json.loads(bot.http_get(url,
-                headers={"User-Agent": bot.STEAM_UA}).decode("utf-8", "ignore"))
+            with open("ratings_cache.json", encoding="utf-8") as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+    url = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
+    for label, cc, cur in bot.STEAM_REGIONS:
+        print(f"\n--- {label} ({cc}) ---")
+        try:
+            data = json.loads(bot.http_get(
+                url.format(cc), headers={"User-Agent": bot.STEAM_UA}
+            ).decode("utf-8", "ignore"))
         except Exception as e:
-            print(f"[{cc}] ошибка: {e}")
+            print(f"  недоступно: {e}")
             continue
         items = ((data.get("specials") or {}).get("items")) or []
-        passed = [i for i in items if i.get("discounted")
-                  and (i.get("discount_percent") or 0) >= bot.STEAM_MIN_DISCOUNT]
-        print(f"\n[{cc}] items={len(items)}, qualifying(>= {bot.STEAM_MIN_DISCOUNT}%)={len(passed)}")
-        for it in passed:
+        print(f"  всего в specials: {len(items)}")
+        for it in items:
+            pct = it.get("discount_percent") or 0
+            final = it.get("final_price") or 0
+            orig = it.get("original_price") or 0
+            title = it.get("name", "?")
             appid = it.get("id")
-            pct   = it.get("discount_percent")
-            orig  = it.get("original_price")
-            final = it.get("final_price")
-            name  = (it.get("name") or "")[:50]
-            keys  = [f"steam:{appid}", f"steam:{appid}:{pct}"]
-            in_seen = [k for k in keys if k in seen]
-            reason = "ok" if final and final > 0 else "final=0 → отбросится"
-            print(f"  appid={appid} pct={pct}% orig={orig} final={final} "
-                  f"name={name!r}")
-            print(f"    in_seen={in_seen or 'no'} [{reason}]")
+            reasons = []
+            if final <= 0:
+                reasons.append("final=0 (бесплатная — пост по ней даёт лента раздач)")
+            if pct < bot.STEAM_MIN_DISCOUNT:
+                reasons.append(f"скидка {pct}% ниже порога {bot.STEAM_MIN_DISCOUNT}%")
+            key = f"steam:{appid}"
+            legacy = f"steam:{appid}:{pct}"
+            if seen and (key in seen or legacy in seen):
+                reasons.append("уже публиковали (seen)")
+            if appid in cache:
+                r = cache[appid] if isinstance(cache[appid], dict) else {}
+                reasons.append(f"рейтинг из кэша: {r.get('desc', '?')} ({r.get('pct', '?')}%)")
+            price = (f"{bot.fmt_price(orig, it.get('currency', cur))} → "
+                     f"{bot.fmt_price(final, it.get('currency', cur))}")
+            status = ("; ".join(reasons) if reasons
+                      else "ПРОШЁЛ бы фильтры → попадёт в очередь")
+            print(f"  [{pct:>3}%] {title} — {price} — {status}")
 
 
 def diag_feeds(seen):
-    section("Ленты: первые 10 записей с причиной пропуска")
-    cutoff = datetime.now(timezone.utc) - timedelta(days=bot.ONLY_FRESH_DAYS)
-    for rubric, url, tmo in bot.FEEDS:
-        print(f"\n[{rubric}]")
-        items = bot.fetch_feed(url, timeout=tmo)
-        print(f"  записей всего: {len(items)}")
+    section("Ленты: первые 10 записей и причина пропуска")
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=bot.ONLY_FRESH_DAYS)
+    feeds = list(bot.FEEDS)
+    if now.weekday() == bot.AMAZON_WEEKDAY:
+        feeds.append(bot.AMAZON_FEED)
+        print("(сегодня воскресенье — лента Amazon тоже проверяется)")
+    for rubric, url, tmo in feeds:
+        print(f"\n--- {rubric} ---")
+        try:
+            items = bot.fetch_feed(url, timeout=tmo)
+        except Exception as e:
+            print(f"  лента недоступна: {e}")
+            continue
+        if not items:
+            print("  лента пуста")
+            continue
+        need = bot.RUBRIC_FILTERS.get(rubric)
         for it in items[:10]:
+            title = (it.get("title") or "?")[:70]
             key = bot.item_key(it)
-            pub = it.get("published")
             reasons = []
             if not key:
-                reasons.append("no-key")
-            if key in seen:
-                reasons.append("in-seen")
+                reasons.append("нет ссылки и заголовка — нет ключа")
+            elif seen and key in seen:
+                reasons.append("уже в seen")
+            pub = it.get("published")
             if pub is not None:
                 if pub.tzinfo is None:
                     pub = pub.replace(tzinfo=timezone.utc)
                 if pub < cutoff:
-                    reasons.append(f"old({pub.date()})")
-            if any(w in (it["title"] + it["summary"]).lower()
+                    reasons.append(f"старше {bot.ONLY_FRESH_DAYS} дней")
+            if any(w in ((it.get("title") or "") + (it.get("summary") or "")).lower()
                    for w in bot.BLOCK_WORDS):
-                reasons.append("block")
-            need = bot.RUBRIC_FILTERS.get(rubric)
-            if need and not any(w in it["title"].lower() for w in need):
-                reasons.append("no-rubric-match")
-            if rubric == "Epic Games Store" and bot.is_epic_mystery(it):
-                reasons.append("MYSTERY")
-            tag = "ПРОЙДЁТ" if not reasons else "skip: " + ",".join(reasons)
-            print(f"  - {it['title'][:60]!r}  "
-                  f"pub={pub.date() if pub else '?'}  [{tag}]")
+                reasons.append("запрещённое слово (BLOCK_WORDS)")
+            if need and not any(w in (it.get("title") or "").lower() for w in need):
+                reasons.append("не проходит рубричный фильтр")
+            if MYSTERY_FN is not None and rubric == EPIC_RUBRIC:
+                try:
+                    if MYSTERY_FN(it):
+                        reasons.append("mystery-запись (тизер, а не раздача)")
+                except Exception:
+                    pass
+            status = ("; ".join(reasons) if reasons
+                      else "ПРОШЛА бы → попадёт в очередь")
+            print(f"  • {title} — {status}")
 
 
 def main():
     seen = diag_seen()
     diag_steam(seen)
     diag_feeds(seen)
-
 
 if __name__ == "__main__":
     main()

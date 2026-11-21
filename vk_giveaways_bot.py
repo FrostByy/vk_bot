@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.15 — публикует бесплатные игры И скидки Steam в сообщество ВК.
-
+VK Giveaways Bot v5.13.17 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 ... (предыдущая история версий сохранена) ...
-
-Начиная с v5.13.15: внедрен «умный фильтр» скидок (Smart Discount).
-Базовый порог снижен до 50%, но скидки 50-60% проходят только для игр
-с высоким рейтингом (90%+ и 80%+). Для остальных порог остается 70%.
+Начиная с v5.13.17: переход на SQLite (bot.db). Старый seen.json автоматически
+мигрируется в базу при первом запуске и переименовывается в seen.json.migrated.
 """
 
 import os
@@ -17,6 +14,7 @@ import sys
 import json
 import time
 import html
+import sqlite3
 import shutil
 import concurrent.futures
 import urllib.request
@@ -54,7 +52,7 @@ MAX_POSTS_PER_RUN = 1
 POST_DELAY_SECONDS = 0
 ONLY_FRESH_DAYS = 14
 
-SEEN_FILE = "seen.json"
+DB_FILE = "bot.db"
 HEALTH_FILE = "health.json"
 RATINGS_FILE = "ratings_cache.json"
 RATING_TTL_DAYS = 7
@@ -89,7 +87,6 @@ STEAM_REGIONS = [
     ("Казахстан", "kz", "KZT"),
     ("США", "us", "USD"),
 ]
-# v5.13.15: Базовый порог снижен до 50%. Умный фильтр отсеет остальное.
 STEAM_MIN_DISCOUNT = 50
 STEAM_MAX_PER_RUN = 2
 STEAM_MIN_RATING = 70
@@ -119,6 +116,59 @@ EMOJI = {
 }
 
 CURRENCY_SYMBOL = {"RUB": "₽", "KZT": "₸", "USD": "$", "EUR": "€"}
+
+
+# ============================ БАЗА ДАННЫХ (SQLite) ============================
+
+class SeenDB:
+    def __init__(self, db_path=DB_FILE):
+        self.db_path = db_path
+        self.conn = sqlite3.connect(db_path)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY)")
+        self.conn.commit()
+        
+        if db_path != ":memory:":
+            self._migrate_from_json()
+            self._cleanup()
+
+    def _migrate_from_json(self):
+        """Одноразовый перенос старых данных из seen.json в SQLite."""
+        if os.path.exists("seen.json"):
+            try:
+                with open("seen.json", encoding="utf-8") as f:
+                    keys = json.load(f)
+                    if keys:
+                        self.conn.executemany("INSERT OR IGNORE INTO seen (key) VALUES (?)", [(k,) for k in keys])
+                        self.conn.commit()
+                os.replace("seen.json", "seen.json.migrated")
+                print("[info] База seen.json успешно перенесена в bot.db")
+            except Exception as e:
+                print(f"[warn] Ошибка миграции seen.json: {e}")
+
+    def _cleanup(self):
+        """Удаляем устаревшие __sched:* (старше 7 дней)."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
+        self.conn.execute("DELETE FROM seen WHERE key LIKE '__sched:%' AND key < ?", (f"__sched:{cutoff}",))
+        self.conn.commit()
+
+    def __contains__(self, key):
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT 1 FROM seen WHERE key = ?", (key,))
+        return cursor.fetchone() is not None
+
+    def add(self, key):
+        self.conn.execute("INSERT OR IGNORE INTO seen (key) VALUES (?)", (key,))
+        self.conn.commit()
+
+    def __len__(self):
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM seen")
+        return cursor.fetchone()[0]
+
+    def get_all(self):
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT key FROM seen")
+        return [row[0] for row in cursor.fetchall()]
 
 
 # ============================ HTTP ============================
@@ -390,7 +440,7 @@ def fetch_steam_rating(appid, cache: dict) -> tuple:
         }
     return pct, desc, total
 
-def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None, cache: dict = None):
+def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cache: dict = None):
     url_tpl = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
     
     def fetch_region(label, cc, cur):
@@ -442,22 +492,17 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None, 
         if not g["discount"]:
             continue
         key = f"steam:{appid}"
-        if seen and key in seen:
+        if key in seen:
             continue
 
         rating_pct, rating_desc, n_reviews = fetch_steam_rating(appid, cache)
         
-        # v5.13.15: «Умный фильтр» скидок (Smart Discount)
-        # Если рейтинг неизвестен, требуем старые надежные 70%.
         min_required_discount = 70
-        
         if rating_pct is not None:
             if rating_pct < STEAM_MIN_RATING:
                 print(f"[skip] {g['title']}: рейтинг {rating_pct}% — "
                       f"ниже порога {STEAM_MIN_RATING}%")
                 continue
-            
-            # Если игра шедевральная, снижаем планку скидки
             if rating_pct >= 90:
                 min_required_discount = 50
             elif rating_pct >= 80:
@@ -480,7 +525,6 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: set = None, 
             "key": key,
             "pct": g["pct_max"],
         })
-    # Сортируем по размеру скидки
     out.sort(key=lambda d: d["pct"], reverse=True)
     out = out[:limit]
     if out:
@@ -873,77 +917,6 @@ def publish(token: str, group_id: str, text: str, link: str = "",
 
 # ============================ Дедупликация ============================
 
-def _safe_date(s: str):
-    try:
-        return datetime.strptime(s, "%Y-%m-%d").date()
-    except Exception:
-        return None
-
-def _migrate_seen(seen: set) -> set:
-    migrated = set()
-    steam_changed = 0
-    for k in seen:
-        if k.startswith("steam:") and k.count(":") == 2:
-            parts = k.split(":")
-            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
-                migrated.add(f"steam:{parts[1]}")
-                steam_changed += 1
-                continue
-        migrated.add(k)
-
-    cutoff = datetime.now(timezone.utc).date() - timedelta(days=7)
-    sched_dropped = 0
-    cleaned = set()
-    for k in migrated:
-        if k.startswith("__sched:"):
-            d = _safe_date(k[len("__sched:"):])
-            if d is not None and d < cutoff:
-                sched_dropped += 1
-                continue
-        cleaned.add(k)
-
-    if steam_changed:
-        print(f"[info] seen.json: миграция ключей Steam {steam_changed} шт. (steam:appid:pct → steam:appid)")
-    if sched_dropped:
-        print(f"[info] seen.json: удалено устаревших __sched:* ключей: {sched_dropped}")
-    return cleaned
-
-def load_seen(write_fix: bool = True) -> set:
-    if os.path.exists(SEEN_FILE):
-        try:
-            with open(SEEN_FILE, encoding="utf-8") as f:
-                return _migrate_seen(set(json.load(f)))
-        except Exception as e:
-            print(f"[warn] seen.json повреждён ({e}) — пробую спасти записи")
-            try:
-                with open(SEEN_FILE, encoding="utf-8", errors="ignore") as f:
-                    raw = f.read()
-                keys = set(re.findall(r'"([^"]+)"', raw))
-                if keys:
-                    print(f"[ok] восстановлено записей: {len(keys)}")
-                    keys = _migrate_seen(keys)
-                    if write_fix:
-                        save_seen(keys)
-                    return keys
-            except Exception:
-                pass
-            print("[warn] спасти не удалось — начинаю с пустой базы")
-    return set()
-
-def save_seen(seen: set):
-    try:
-        if os.path.exists(SEEN_FILE):
-            try:
-                shutil.copyfile(SEEN_FILE, SEEN_FILE + ".bak")
-            except Exception:
-                pass
-        tmp = SEEN_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(sorted(seen), f, ensure_ascii=False)
-        os.replace(tmp, SEEN_FILE)
-    except Exception as e:
-        print(f"[warn] seen.json НЕ сохранён: {e} — отмеченные записи появятся в очереди на следующем прогоне")
-
 def item_key(item: dict) -> str:
     return item.get("link") or item.get("title", "")
 
@@ -987,7 +960,7 @@ def main():
     if not dry_run:
         update_health()
 
-    seen = load_seen(write_fix=not dry_run)
+    seen = SeenDB(":memory:" if dry_run else DB_FILE)
     ratings_cache = load_ratings_cache()
     
     queue = list()  # (rubric, kind, obj)
@@ -1033,11 +1006,9 @@ def main():
                 # v5.13.14: Жесткий фильтр для itch.io
                 if rubric == "itch.io":
                     text_lower = (it["title"] + " " + it["summary"]).lower()
-                    # 1. Публикуем только то, что похоже на раздачу
                     is_giveaway = any(w in text_lower for w in ["100% off", "free", "giveaway", "бесплатно", "халява", "раздача", "temporarily free"])
                     if not is_giveaway:
                         continue
-                    # 2. Отсекаем шлак (ассеты, музыку, шаблоны, NSFW)
                     junk_words = ["asset", "template", "tileset", "sfx", "soundtrack", "nsfw", "adult", "18+", "game jam", "bundle", "tool", "plugin", "script", "source code", "texture", "3d model", "sprites", "art pack", "sprite"]
                     if any(w in text_lower for w in junk_words):
                         print(f"[skip itch.io] отсеян мусор: {it['title'][:50]}")
@@ -1161,7 +1132,6 @@ def main():
             seen.add(key)
             if pub_slot is not None and sched_key:
                 seen.add(sched_key) 
-            save_seen(seen)
             update_health(post_title=obj.get("title", ""), post_source=rubric)
             if in_schedule:
                 when = f" (выйдет {pub_slot.strftime('%d.%m %H:%M')} МСК)"
@@ -1185,7 +1155,7 @@ def main():
                 print(f"[tg] сбой отправки в Telegram (не критично): {_tg_e}")
         except Exception as e:
             print(f"[err] пост не опубликован: {e}")
-            print("[info] запись НЕ добавлена в seen.json — бот попробует снова на следующем прогоне")
+            print("[info] запись НЕ добавлена в БД — бот попробует снова на следующем прогоне")
             try:
                 import notify_tg
                 notify_tg.send_alert(f"❌ Ошибка публикации поста\n\n{obj.get('title', '')}\n\n{e}")
