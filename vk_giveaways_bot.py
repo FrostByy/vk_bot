@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.17 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.18 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+
 ... (предыдущая история версий сохранена) ...
-Начиная с v5.13.17: переход на SQLite (bot.db). Старый seen.json автоматически
-мигрируется в базу при первом запуске и переименовывается в seen.json.migrated.
+
+Начиная с v5.13.18: добавлены случайные призывы к действию (Random CTA),
+интеграция GamerPower API для поиска новых раздач и улучшенное визуальное
+форматирование постов (эмодзи-блоки для названия, цены и рейтинга).
 """
 
 import os
@@ -14,6 +17,7 @@ import sys
 import json
 import time
 import html
+import random
 import sqlite3
 import shutil
 import concurrent.futures
@@ -57,7 +61,15 @@ HEALTH_FILE = "health.json"
 RATINGS_FILE = "ratings_cache.json"
 RATING_TTL_DAYS = 7
 
-CTA_TEXT = "Забрал? Плюсни 👍 — так я пойму, что постить чаще."
+# v5.13.18: Случайные призывы к действию для вовлеченности
+CTA_TEXTS = [
+    "Забрал? Плюсни 👍 — так я пойму, что постить чаще.",
+    "Беги забирать, пока не одумались! 🏃‍♂️",
+    "Твой бэклог пополнится. Согласен? 😉",
+    "Халява не ждет! Успей кликнуть. ⏳",
+    "Ставь лайк, если забрал! ❤️",
+    "Отличный повод залипнуть на выходных. 🎮"
+]
 
 FREE_WEEKEND_MARKERS = (
     "free weekend", "freeweekend", "free week",
@@ -101,6 +113,7 @@ RUBRIC_FILTERS = {
 EMOJI = {
     "Epic Games Store": "🎁",
     "itch.io": "🕹️",
+    "GamerPower": "🎮",
     "Epic Mobile (Android)": "📱",
     "Epic Mobile (iOS)": "📱",
     "GOG": "🎁",
@@ -132,7 +145,6 @@ class SeenDB:
             self._cleanup()
 
     def _migrate_from_json(self):
-        """Одноразовый перенос старых данных из seen.json в SQLite."""
         if os.path.exists("seen.json"):
             try:
                 with open("seen.json", encoding="utf-8") as f:
@@ -146,7 +158,6 @@ class SeenDB:
                 print(f"[warn] Ошибка миграции seen.json: {e}")
 
     def _cleanup(self):
-        """Удаляем устаревшие __sched:* (старше 7 дней)."""
         cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
         self.conn.execute("DELETE FROM seen WHERE key LIKE '__sched:%' AND key < ?", (f"__sched:{cutoff}",))
         self.conn.commit()
@@ -164,11 +175,6 @@ class SeenDB:
         cursor = self.conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM seen")
         return cursor.fetchone()[0]
-
-    def get_all(self):
-        cursor = self.conn.cursor()
-        cursor.execute("SELECT key FROM seen")
-        return [row[0] for row in cursor.fetchall()]
 
 
 # ============================ HTTP ============================
@@ -276,6 +282,39 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
             if n < attempts:
                 time.sleep(3)
     return list()
+
+# ============================ GamerPower API ============================
+
+def fetch_gamerpower():
+    """v5.13.18: Получаем бесплатные раздачи с GamerPower."""
+    url = "https://www.gamerpower.com/api/giveaways?platform=pc"
+    try:
+        data = json.loads(http_get(url, timeout=30).decode("utf-8", "ignore"))
+    except Exception as e:
+        print(f"[warn] GamerPower недоступен: {e}")
+        return []
+    
+    items = []
+    for it in data:
+        if it.get("status") != "Active" or it.get("type") != "Game":
+            continue
+        
+        # Пытаемся распарсить дату
+        pub = None
+        try:
+            pub = datetime.strptime(it.get("published_date", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        except Exception:
+            pass
+            
+        items.append({
+            "title": it.get("title", ""),
+            "link": it.get("open_giveaway_url", ""),
+            "summary": it.get("description", "")[:300],
+            "published": pub,
+            "image_url": it.get("image", ""),
+        })
+    print(f"[ok] GamerPower — записей: {len(items)}")
+    return items
 
 # ============================ Кэш рейтингов ============================
 
@@ -848,9 +887,10 @@ def build_post(rubric: str, item: dict) -> str:
         tags = "#бесплатныевыходные #халява"
     else:
         header = f"{e} РАЗДАЧА | {rubric}"
-        cta = CTA_TEXT
+        cta = random.choice(CTA_TEXTS) # v5.13.18: случайный CTA
         tags = "#раздача #халява"
-    parts = [header, "", f"\u25B8 {clean_title(item['title'])}", ""]
+        
+    parts = [header, "", f"🎮 <b>{clean_title(item['title'])}</b>", ""]
     if rubric == "PS Plus":
         parts += ["Игры месяца доступны подписчикам PS Plus "
                   "(Essential, Extra и Premium).", ""]
@@ -869,18 +909,26 @@ def build_post(rubric: str, item: dict) -> str:
 
 def build_deal_post(rubric: str, deal: dict) -> str:
     e = EMOJI.get(rubric, "\U0001F525")
-    parts = [f'{e} СКИДКА | {rubric}', "", f"\u25B8 {deal['title']}", ""]
+    cta = random.choice(CTA_TEXTS) # v5.13.18: случайный CTA
+    
+    parts = [f'{e} СКИДКА | {rubric}', "", f"🎮 <b>{deal['title']}</b>", ""]
+    
+    parts.append("💰 <b>Цены:</b>")
     for label, price_str in deal["discount"].items():
-        parts.append(f"• {label}: {price_str}")
+        parts.append(f"  • {label}: {price_str}")
+        
     rating = deal.get("rating")
     if rating:
         desc, pct, _n = rating
         if desc and pct is not None:
-            parts.append(f"• Отзывы: {desc} ({pct}%)")
+            parts.append(f"\n⭐ <b>Отзывы:</b> {desc} ({pct}%)")
         elif desc:
-            parts.append(f"• Отзывы: {desc}")
-    parts += ["", deal["link"], "",
-              "#скидка #игры"]
+            parts.append(f"\n⭐ <b>Отзывы:</b> {desc}")
+            
+    parts += ["", deal["link"], ""]
+    if cta:
+        parts += [cta, ""]
+    parts += ["#скидка #игры"]
     return "\n".join(parts)
 
 def vk_post(token: str, group_id: str, message: str, attachments: str = "",
@@ -899,21 +947,24 @@ def vk_post(token: str, group_id: str, message: str, attachments: str = "",
 
 def publish(token: str, group_id: str, text: str, link: str = "",
             photo_att: str = "", publish_date: datetime = None) -> tuple:
+    # v5.13.18: для ВК мы убираем HTML-теги <b>, так как ВК их не парсит в wall.post
+    vk_text = text.replace("<b>", "").replace("</b>", "")
+
     if photo_att:
         try:
-            pid = vk_post(token, group_id, text, photo_att, publish_date=publish_date)
+            pid = vk_post(token, group_id, vk_text, photo_att, publish_date=publish_date)
             return pid, publish_date is not None
         except Exception as e:
             print(f"[warn] пост с картинкой не удался: {e} — публикую без неё")
     if link:
         try:
-            return vk_post(token, group_id, text, link), False
+            return vk_post(token, group_id, vk_text, link), False
         except Exception as e:
             if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
                 print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
             else:
                 raise
-    return vk_post(token, group_id, text, ""), False
+    return vk_post(token, group_id, vk_text, ""), False
 
 # ============================ Дедупликация ============================
 
@@ -1018,6 +1069,15 @@ def main():
                 if need and not any(w in it["title"].lower() for w in need):
                     continue
                 raw.append((rubric, it, key))
+
+    # v5.13.18: Добавляем раздачи из GamerPower
+    for it in fetch_gamerpower():
+        key = item_key(it)
+        pub = it.get("published")
+        if pub and pub < cutoff:
+            continue
+        if key not in seen:
+            raw.append(("GamerPower", it, key))
 
     giveaways = [(r, it) for r, it, k in raw if k not in seen]
 
