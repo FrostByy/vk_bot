@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Тесты для бота (v5.13.11). Проверяем самые хрупкие функции."""
+"""Тесты для бота (v5.13.17). Проверяем самые хрупкие функции и БД."""
 import datetime
 from unittest.mock import patch
 import vk_giveaways_bot as bot
@@ -35,10 +35,20 @@ def test_is_free_weekend():
     # Обычная раздача не должна определяться как выходные
     assert bot.is_free_weekend({"title": "Раздача игры навсегда", "summary": ""}) is False
 
-def test_migrate_seen():
-    # Проверяем миграцию ключей Steam (старый формат -> новый)
-    old_seen = {"steam:12345:70", "https://example.com/game"}
-    new_seen = bot._migrate_seen(old_seen)
-    assert "steam:12345" in new_seen
-    assert "steam:12345:70" not in new_seen
-    assert "https://example.com/game" in new_seen
+def test_seen_db():
+    # Проверяем работу SQLite базы данных (в оперативной памяти)
+    db = bot.SeenDB(":memory:")
+    
+    # Изначально база пуста
+    assert "steam:12345" not in db
+    assert len(db) == 0
+    
+    # Добавляем запись и проверяем
+    db.add("steam:12345")
+    assert "steam:12345" in db
+    assert "steam:999" not in db
+    assert len(db) == 1
+    
+    # Повторное добавление не должно создавать дубль
+    db.add("steam:12345")
+    assert len(db) == 1
