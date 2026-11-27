@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.18 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.20 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.13.18: добавлены случайные призывы к действию (Random CTA),
-интеграция GamerPower API для поиска новых раздач и улучшенное визуальное
-форматирование постов (эмодзи-блоки для названия, цены и рейтинга).
+Начиная с v5.13.20: Использование user_token для постинга (обход бага VK ID с invalid token type).
+Добавлен .strip() для токенов.
 """
 
 import os
@@ -61,7 +60,6 @@ HEALTH_FILE = "health.json"
 RATINGS_FILE = "ratings_cache.json"
 RATING_TTL_DAYS = 7
 
-# v5.13.18: Случайные призывы к действию для вовлеченности
 CTA_TEXTS = [
     "Забрал? Плюсни 👍 — так я пойму, что постить чаще.",
     "Беги забирать, пока не одумались! 🏃‍♂️",
@@ -286,7 +284,6 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
 # ============================ GamerPower API ============================
 
 def fetch_gamerpower():
-    """v5.13.18: Получаем бесплатные раздачи с GamerPower."""
     url = "https://www.gamerpower.com/api/giveaways?platform=pc"
     try:
         data = json.loads(http_get(url, timeout=30).decode("utf-8", "ignore"))
@@ -299,7 +296,6 @@ def fetch_gamerpower():
         if it.get("status") != "Active" or it.get("type") != "Game":
             continue
         
-        # Пытаемся распарсить дату
         pub = None
         try:
             pub = datetime.strptime(it.get("published_date", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
@@ -887,7 +883,7 @@ def build_post(rubric: str, item: dict) -> str:
         tags = "#бесплатныевыходные #халява"
     else:
         header = f"{e} РАЗДАЧА | {rubric}"
-        cta = random.choice(CTA_TEXTS) # v5.13.18: случайный CTA
+        cta = random.choice(CTA_TEXTS)
         tags = "#раздача #халява"
         
     parts = [header, "", f"🎮 <b>{clean_title(item['title'])}</b>", ""]
@@ -909,7 +905,7 @@ def build_post(rubric: str, item: dict) -> str:
 
 def build_deal_post(rubric: str, deal: dict) -> str:
     e = EMOJI.get(rubric, "\U0001F525")
-    cta = random.choice(CTA_TEXTS) # v5.13.18: случайный CTA
+    cta = random.choice(CTA_TEXTS)
     
     parts = [f'{e} СКИДКА | {rubric}', "", f"🎮 <b>{deal['title']}</b>", ""]
     
@@ -947,7 +943,6 @@ def vk_post(token: str, group_id: str, message: str, attachments: str = "",
 
 def publish(token: str, group_id: str, text: str, link: str = "",
             photo_att: str = "", publish_date: datetime = None) -> tuple:
-    # v5.13.18: для ВК мы убираем HTML-теги <b>, так как ВК их не парсит в wall.post
     vk_text = text.replace("<b>", "").replace("</b>", "")
 
     if photo_att:
@@ -999,9 +994,10 @@ def update_health(post_title: str = None, post_source: str = None):
 
 def main():
     dry_run = "--dry-run" in sys.argv
-    token = os.environ.get("VK_TOKEN", "")
-    group_id = os.environ.get("VK_GROUP_ID", "")
-    user_token = os.environ.get("VK_USER_TOKEN", "")
+    # v5.13.20: Обязательный strip(), чтобы убрать невидимые пробелы
+    token = os.environ.get("VK_TOKEN", "").strip()
+    group_id = os.environ.get("VK_GROUP_ID", "").strip()
+    user_token = os.environ.get("VK_USER_TOKEN", "").strip()
 
     if not token or not group_id:
         if not dry_run:
@@ -1054,7 +1050,6 @@ def main():
                 if any(w in (it["title"] + it["summary"]).lower() for w in BLOCK_WORDS):
                     continue
                 
-                # v5.13.14: Жесткий фильтр для itch.io
                 if rubric == "itch.io":
                     text_lower = (it["title"] + " " + it["summary"]).lower()
                     is_giveaway = any(w in text_lower for w in ["100% off", "free", "giveaway", "бесплатно", "халява", "раздача", "temporarily free"])
@@ -1070,7 +1065,6 @@ def main():
                     continue
                 raw.append((rubric, it, key))
 
-    # v5.13.18: Добавляем раздачи из GamerPower
     for it in fetch_gamerpower():
         key = item_key(it)
         pub = it.get("published")
@@ -1187,7 +1181,8 @@ def main():
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
         try:
-            pid, in_schedule = publish(token, group_id, text, link, photo_att,
+            # v5.13.20: Используем user_token для постинга, так как VK ID сломал токены сообществ
+            pid, in_schedule = publish(user_token or token, group_id, text, link, photo_att,
                                        publish_date=pub_slot)
             seen.add(key)
             if pub_slot is not None and sched_key:
