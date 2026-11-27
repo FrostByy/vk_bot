@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.20 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.21 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
 Начиная с v5.13.20: Использование user_token для постинга (обход бага VK ID с invalid token type).
 Добавлен .strip() для токенов.
+Начиная с v5.13.21: Исправлено дублирование ссылок в постах ВК (ссылка теперь передается только в тексте).
 """
 
 import os
@@ -951,15 +952,10 @@ def publish(token: str, group_id: str, text: str, link: str = "",
             return pid, publish_date is not None
         except Exception as e:
             print(f"[warn] пост с картинкой не удался: {e} — публикую без неё")
-    if link:
-        try:
-            return vk_post(token, group_id, vk_text, link), False
-        except Exception as e:
-            if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
-                print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
-            else:
-                raise
-    return vk_post(token, group_id, vk_text, ""), False
+            
+    # v5.13.21: НЕ передаем link в attachments, чтобы не было дубля.
+    # ВК сам сделает красивое превью из ссылки, которая уже есть в тексте.
+    return vk_post(token, group_id, vk_text), False
 
 # ============================ Дедупликация ============================
 
