@@ -106,7 +106,7 @@ STEAM_MIN_RATING = 70
 BLOCK_WORDS = list()
 
 RUBRIC_FILTERS = {
-    "Халява (RU)": ["халява", "бесплатн", "раздач"],
+    "Халява (RU)": ["раздача", "раздают", "бесплатно забрать", "халява"],
     "PS Plus": ["playstation plus monthly games"],
 }
 

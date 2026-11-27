@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import os
+import sys
 import json
 import subprocess
 import sqlite3
@@ -46,7 +47,7 @@ HTML_TEMPLATE = """
             </a>
         </nav>
         <div class="p-4 border-t border-slate-700 text-xs text-slate-400 text-center">
-            Работает локально<br>v5.13.17 (SQLite)
+            Работает локально<br>v5.13.18 (SQLite)
         </div>
     </aside>
 
@@ -313,15 +314,27 @@ def index():
 def run_action(action):
     try:
         if action == "dry-run":
-            cmd = ["python", "vk_giveaways_bot.py", "--dry-run"]
+            cmd = [sys.executable, "vk_giveaways_bot.py", "--dry-run"]
         elif action == "diag":
-            cmd = ["python", "diag.py"]
+            cmd = [sys.executable, "diag.py"]
         elif action == "git-pull":
             cmd = ["git", "pull"]
         else:
             return jsonify({"output": "Неизвестная команда."})
         
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120)
+        # Отключаем создание черного окна в Windows (CREATE_NO_WINDOW)
+        creation_flags = 0x08000000 if os.name == 'nt' else 0
+
+        result = subprocess.run(
+            cmd, 
+            capture_output=True, 
+            text=True, 
+            encoding='utf-8', 
+            errors='replace', 
+            timeout=120,
+            creationflags=creation_flags
+        )
+        
         output = result.stdout + "\n" + result.stderr
         return jsonify({"output": output if output.strip() else "Команда выполнена без вывода."})
     except Exception as e:

@@ -1,4 +1,3 @@
 @echo off
-cd /d C:\Users\FrostByy\Desktop\vk_bot
-call .venv\Scripts\activate
-start "" pythonw dashboard.py
+cd /d "C:\Users\FrostByy\Desktop\vk_bot"
+start "" /B ".venv\Scripts\python.exe" dashboard.py
