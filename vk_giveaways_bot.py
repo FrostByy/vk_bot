@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.21 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.22 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.13.20: Использование user_token для постинга (обход бага VK ID с invalid token type).
-Добавлен .strip() для токенов.
-Начиная с v5.13.21: Исправлено дублирование ссылок в постах ВК (ссылка теперь передается только в тексте).
+Начиная с v5.13.22: Внедрено гибкое расписание.
+- Epic Games всегда откладывается на 19:00.
+- Остальные раздачи публикуются сразу, если сейчас 10:00-21:00, иначе откладываются до 10:00.
+- Исправлен баг: publish_date теперь передается в запасные ветки публикации.
 """
 
 import os
@@ -206,13 +207,32 @@ def check_url_alive(url: str) -> bool:
 
 # ============================ Отложка ============================
 
-def next_publish_slot():
+def get_publish_slot(rubric: str):
+    """v5.13.22: Гибкое расписание.
+    Epic -> всегда 19:00.
+    Остальные -> сразу (если 10-21ч), иначе 10:00 следующего дня."""
     tz = ZoneInfo(SCHEDULE_TZ)
     now = datetime.now(tz)
-    slot = now.replace(hour=POST_HOUR, minute=POST_MINUTE, second=0, microsecond=0)
-    if slot <= now + timedelta(minutes=SLOT_MARGIN_MINUTES):
+    
+    if not PUBLISH_SCHEDULED:
         return None
-    return slot
+
+    # 1. Epic Games всегда в 19:00
+    if rubric == "Epic Games Store":
+        slot = now.replace(hour=POST_HOUR, minute=POST_MINUTE, second=0, microsecond=0)
+        if slot <= now + timedelta(minutes=SLOT_MARGIN_MINUTES):
+            slot += timedelta(days=1)
+        return slot
+    
+    # 2. Остальные: с 10:00 до 21:00 публикуем сразу
+    if 10 <= now.hour < 21:
+        return None
+    
+    # 3. Ночью откладываем до 10 утра
+    if now.hour >= 21:
+        return (now + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+    else:
+        return now.replace(hour=10, minute=0, second=0, microsecond=0)
 
 # ============================ RSS / Atom ============================
 
@@ -946,16 +966,33 @@ def publish(token: str, group_id: str, text: str, link: str = "",
             photo_att: str = "", publish_date: datetime = None) -> tuple:
     vk_text = text.replace("<b>", "").replace("</b>", "")
 
-    if photo_att:
+    def _try_post(attach: str) -> tuple:
         try:
-            pid = vk_post(token, group_id, vk_text, photo_att, publish_date=publish_date)
+            pid = vk_post(token, group_id, vk_text, attach, publish_date=publish_date)
             return pid, publish_date is not None
         except Exception as e:
+            if publish_date is not None:
+                print(f"[warn] ВК отклонил отложку ({e}) — публикую сразу!")
+                pid = vk_post(token, group_id, vk_text, attach)
+                return pid, False
+            raise e
+
+    if photo_att:
+        try:
+            return _try_post(photo_att)
+        except Exception as e:
             print(f"[warn] пост с картинкой не удался: {e} — публикую без неё")
-            
-    # v5.13.21: НЕ передаем link в attachments, чтобы не было дубля.
-    # ВК сам сделает красивое превью из ссылки, которая уже есть в тексте.
-    return vk_post(token, group_id, vk_text), False
+    
+    if link:
+        try:
+            return _try_post(link)
+        except Exception as e:
+            if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
+                print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
+            else:
+                raise
+    
+    return _try_post("")
 
 # ============================ Дедупликация ============================
 
@@ -990,7 +1027,6 @@ def update_health(post_title: str = None, post_source: str = None):
 
 def main():
     dry_run = "--dry-run" in sys.argv
-    # v5.13.20: Обязательный strip(), чтобы убрать невидимые пробелы
     token = os.environ.get("VK_TOKEN", "").strip()
     group_id = os.environ.get("VK_GROUP_ID", "").strip()
     user_token = os.environ.get("VK_USER_TOKEN", "").strip()
@@ -1097,19 +1133,6 @@ def main():
 
     queue.sort(key=lambda x: {"mystery": 0, "deal": 1, "giveaway": 2}[x[1]])
 
-    slot = next_publish_slot() if PUBLISH_SCHEDULED else None
-    sched_key = f"__sched:{slot:%Y-%m-%d}" if slot is not None else ""
-    if slot is not None and sched_key in seen:
-        if not dry_run:
-            print("[info] отложка на сегодня уже занята другим постом — этот выйдет сразу")
-        slot = None
-        sched_key = ""
-    if not dry_run:
-        if slot is not None:
-            print(f"[info] публикация в отложку: {slot.strftime('%d.%m %H:%M')} МСК")
-        else:
-            print("[info] слот публикации близко или прошёл — публикую сразу")
-
     for rubric, kind, obj in queue[:MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN]:
         if kind == "deal":
             text = build_deal_post(rubric, obj)
@@ -1122,6 +1145,23 @@ def main():
         link = obj.get("link", "")
         if kind == "mystery" and not link:
             link = EPIC_FREE_GAMES_URL
+
+        # --- v5.13.22: Гибкая логика отложки ---
+        pub_slot = get_publish_slot(rubric)
+        sched_key = f"__sched:{pub_slot:%Y-%m-%d}" if pub_slot is not None else ""
+        
+        # Если слот на сегодня уже занят, публикуем этот пост сразу
+        if pub_slot is not None and sched_key in seen:
+            print("[info] отложка на сегодня уже занята — публикую этот пост сразу")
+            pub_slot = None
+            sched_key = ""
+        
+        if not dry_run:
+            if pub_slot is not None:
+                print(f"[info] публикация в отложку на {pub_slot.strftime('%d.%m %H:%M')} МСК")
+            else:
+                print("[info] публикация сразу")
+        # ---------------------------------------
 
         if kind in ("giveaway", "mystery") and link:
             if not check_url_alive(link):
@@ -1161,8 +1201,6 @@ def main():
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
 
-        pub_slot = None if kind == "mystery" else slot
-
         if dry_run:
             print("=" * 60)
             print(f"[RUBRIC] {rubric} ({kind})")
@@ -1172,12 +1210,11 @@ def main():
             if pub_slot is not None:
                 print(f"[info] (dry-run) пост ушёл бы в отложку на {pub_slot.strftime('%d.%m %H:%M')} МСК")
             else:
-                print("[info] (dry-run) пост вышел бы сразу (тизер mystery либо слот близко/занят)")
+                print("[info] (dry-run) пост вышел бы сразу")
             continue
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
         try:
-            # v5.13.20: Используем user_token для постинга, так как VK ID сломал токены сообществ
             pid, in_schedule = publish(user_token or token, group_id, text, link, photo_att,
                                        publish_date=pub_slot)
             seen.add(key)
