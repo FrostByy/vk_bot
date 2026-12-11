@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.23 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.24 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.13.23: Добавлен прямой парсинг Epic Games GraphQL API. 
-Бот теперь собирает ВСЕ игры со 100% скидкой в магазине Epic, 
-а не только те, что попали в сторонние RSS-ленты.
+Начиная с v5.13.24: Удален сломанный прямой парсер Epic Games (HTTP 400).
+Возвращена публикация через основной токен сообщества (token) 
+вместо user_token, так как ВК блокирует постинг из-под пользовательских токенов.
 """
 
 import os
@@ -331,92 +331,6 @@ def fetch_gamerpower():
         })
     print(f"[ok] GamerPower — записей: {len(items)}")
     return items
-
-# ============================ Epic 100% Discounts ============================
-
-def fetch_epic_100_discounts():
-    """v5.13.23: Ищет ВСЕ игры в Epic Store со скидкой 100%."""
-    url = "https://store.epicgames.com/graphql"
-    query = """
-    query searchStoreQuery($count: Int, $country: String!, $locale: String) {
-      Catalog {
-        searchStore(count: $count, country: $country, locale: $locale, onSale: true) {
-          elements {
-            title
-            productSlug
-            urlSlug
-            description
-            price {
-              totalPrice {
-                originalPrice
-                discountPrice
-              }
-            }
-            keyImages {
-              type
-              url
-            }
-          }
-        }
-      }
-    }
-    """
-    payload = {
-        "query": query,
-        "variables": {
-            "count": 100,
-            "country": "RU",
-            "locale": "ru-RU"
-        }
-    }
-    
-    try:
-        req = urllib.request.Request(
-            url, 
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": STEAM_UA
-            }
-        )
-        with urllib.request.urlopen(req, timeout=20) as r:
-            data = json.loads(r.read().decode("utf-8", "ignore"))
-            
-        elements = data.get("data", {}).get("Catalog", {}).get("searchStore", {}).get("elements", [])
-        
-        items = []
-        for el in elements:
-            # Отсеиваем бесплатные игры (F2P), нам нужны только те, что были платными
-            total_price = el.get("price", {}).get("totalPrice", {})
-            orig = total_price.get("originalPrice", 0)
-            disc = total_price.get("discountPrice", 1)
-            
-            if orig > 0 and disc == 0:
-                # Ищем ссылку
-                slug = el.get("productSlug") or el.get("urlSlug")
-                if not slug:
-                    continue
-                link = f"https://store.epicgames.com/ru/p/{slug}"
-                
-                # Ищем картинку
-                image_url = ""
-                for img in el.get("keyImages", []):
-                    if img.get("type") in ("Thumbnail", "OfferImageWide"):
-                        image_url = img.get("url")
-                        break
-                        
-                items.append({
-                    "title": el.get("title", ""),
-                    "link": link,
-                    "summary": el.get("description", "")[:300],
-                    "published": datetime.now(timezone.utc), # Считаем, что акция свежая
-                    "image_url": image_url,
-                })
-        print(f"[ok] Epic 100% Discounts — записей: {len(items)}")
-        return items
-    except Exception as e:
-        print(f"[warn] Epic 100% Discounts недоступен: {e}")
-        return []
 
 # ============================ Кэш рейтингов ============================
 
@@ -1174,12 +1088,6 @@ def main():
                     continue
                 raw.append((rubric, it, key))
 
-    # v5.13.23: Прямой парсинг Epic (все 100% скидки)
-    for it in fetch_epic_100_discounts():
-        key = item_key(it)
-        if key not in seen:
-            raw.append(("Epic Games Store", it, key))
-
     for it in fetch_gamerpower():
         key = item_key(it)
         pub = it.get("published")
@@ -1298,7 +1206,8 @@ def main():
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
         try:
-            pid, in_schedule = publish(user_token or token, group_id, text, link, photo_att,
+            # v5.13.24: Возвращаем token для постинга, так как user_token не имеет прав на отложку/постинг в группы
+            pid, in_schedule = publish(token, group_id, text, link, photo_att,
                                        publish_date=pub_slot)
             seen.add(key)
             if pub_slot is not None and sched_key:
