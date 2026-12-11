@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.22 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.13.23 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.13.22: Внедрено гибкое расписание.
-- Epic Games всегда откладывается на 19:00.
-- Остальные раздачи публикуются сразу, если сейчас 10:00-21:00, иначе откладываются до 10:00.
-- Исправлен баг: publish_date теперь передается в запасные ветки публикации.
+Начиная с v5.13.23: Добавлен прямой парсинг Epic Games GraphQL API. 
+Бот теперь собирает ВСЕ игры со 100% скидкой в магазине Epic, 
+а не только те, что попали в сторонние RSS-ленты.
 """
 
 import os
@@ -332,6 +331,92 @@ def fetch_gamerpower():
         })
     print(f"[ok] GamerPower — записей: {len(items)}")
     return items
+
+# ============================ Epic 100% Discounts ============================
+
+def fetch_epic_100_discounts():
+    """v5.13.23: Ищет ВСЕ игры в Epic Store со скидкой 100%."""
+    url = "https://store.epicgames.com/graphql"
+    query = """
+    query searchStoreQuery($count: Int, $country: String!, $locale: String) {
+      Catalog {
+        searchStore(count: $count, country: $country, locale: $locale, onSale: true) {
+          elements {
+            title
+            productSlug
+            urlSlug
+            description
+            price {
+              totalPrice {
+                originalPrice
+                discountPrice
+              }
+            }
+            keyImages {
+              type
+              url
+            }
+          }
+        }
+      }
+    }
+    """
+    payload = {
+        "query": query,
+        "variables": {
+            "count": 100,
+            "country": "RU",
+            "locale": "ru-RU"
+        }
+    }
+    
+    try:
+        req = urllib.request.Request(
+            url, 
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": STEAM_UA
+            }
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+            
+        elements = data.get("data", {}).get("Catalog", {}).get("searchStore", {}).get("elements", [])
+        
+        items = []
+        for el in elements:
+            # Отсеиваем бесплатные игры (F2P), нам нужны только те, что были платными
+            total_price = el.get("price", {}).get("totalPrice", {})
+            orig = total_price.get("originalPrice", 0)
+            disc = total_price.get("discountPrice", 1)
+            
+            if orig > 0 and disc == 0:
+                # Ищем ссылку
+                slug = el.get("productSlug") or el.get("urlSlug")
+                if not slug:
+                    continue
+                link = f"https://store.epicgames.com/ru/p/{slug}"
+                
+                # Ищем картинку
+                image_url = ""
+                for img in el.get("keyImages", []):
+                    if img.get("type") in ("Thumbnail", "OfferImageWide"):
+                        image_url = img.get("url")
+                        break
+                        
+                items.append({
+                    "title": el.get("title", ""),
+                    "link": link,
+                    "summary": el.get("description", "")[:300],
+                    "published": datetime.now(timezone.utc), # Считаем, что акция свежая
+                    "image_url": image_url,
+                })
+        print(f"[ok] Epic 100% Discounts — записей: {len(items)}")
+        return items
+    except Exception as e:
+        print(f"[warn] Epic 100% Discounts недоступен: {e}")
+        return []
 
 # ============================ Кэш рейтингов ============================
 
@@ -884,7 +969,7 @@ def is_free_weekend(item: dict) -> bool:
 
 def is_epic_mystery(item: dict) -> bool:
     text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
-    return any(m in text for m in MYSTERY_MARKERS)
+    return any(m in text for m in MYSTERY_MARKERS) or "mystery" in text
 
 def build_mystery_post(rubric: str, item: dict) -> str:
     e = EMOJI.get(rubric, "\U0001F381")
@@ -983,15 +1068,7 @@ def publish(token: str, group_id: str, text: str, link: str = "",
         except Exception as e:
             print(f"[warn] пост с картинкой не удался: {e} — публикую без неё")
     
-    if link:
-        try:
-            return _try_post(link)
-        except Exception as e:
-            if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
-                print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
-            else:
-                raise
-    
+    # v5.13.21: НЕ передаем link в attachments, чтобы не было дубля.
     return _try_post("")
 
 # ============================ Дедупликация ============================
@@ -1096,6 +1173,12 @@ def main():
                 if need and not any(w in it["title"].lower() for w in need):
                     continue
                 raw.append((rubric, it, key))
+
+    # v5.13.23: Прямой парсинг Epic (все 100% скидки)
+    for it in fetch_epic_100_discounts():
+        key = item_key(it)
+        if key not in seen:
+            raw.append(("Epic Games Store", it, key))
 
     for it in fetch_gamerpower():
         key = item_key(it)
