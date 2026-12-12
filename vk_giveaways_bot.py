@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.14.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.14.1 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.14.0: 
+Начиная с v5.14.1: 
 1. Добавлена поддержка мобильных игр (Android/iOS) через GamerPower.
 2. Генерация RSS-ленты (feed.xml) для автоматического импорта постов в Дзен.
+3. Внедрено отслеживание исторических минимумов цен (Price History).
 """
 
 import os
@@ -148,6 +149,14 @@ class SeenDB:
                 published_at DATETIME
             )
         """)
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS price_history (
+                appid TEXT PRIMARY KEY,
+                min_price_cents INTEGER,
+                currency TEXT,
+                last_updated DATETIME
+            )
+        """)
         self.conn.commit()
         
         if db_path != ":memory:":
@@ -193,7 +202,6 @@ class SeenDB:
             (title, text, link, image_url, now_utc)
         )
         self.conn.commit()
-        # Оставляем только последние 50 постов, чтобы база не разрасталась
         self.conn.execute("DELETE FROM published_posts WHERE id NOT IN (SELECT id FROM published_posts ORDER BY id DESC LIMIT 50)")
         self.conn.commit()
 
@@ -201,6 +209,23 @@ class SeenDB:
         cursor = self.conn.cursor()
         cursor.execute("SELECT title, text, link, image_url, published_at FROM published_posts ORDER BY id DESC LIMIT ?", (limit,))
         return cursor.fetchall()
+
+    # --- v5.14.1: Методы для истории цен ---
+    def get_min_price(self, appid: str, currency: str):
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT min_price_cents FROM price_history WHERE appid = ? AND currency = ?", (str(appid), currency))
+        row = cursor.fetchone()
+        return row[0] if row else None
+
+    def update_min_price(self, appid: str, price_cents: int, currency: str):
+        self.conn.execute("""
+            INSERT INTO price_history (appid, min_price_cents, currency, last_updated) 
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(appid) DO UPDATE SET 
+                min_price_cents = MIN(min_price_cents, excluded.min_price_cents),
+                last_updated = excluded.last_updated
+        """, (str(appid), price_cents, currency, datetime.now(timezone.utc).isoformat()))
+        self.conn.commit()
 
 
 # ============================ HTTP ============================
@@ -325,7 +350,6 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
 # ============================ GamerPower API ============================
 
 def fetch_gamerpower():
-    # v5.14.0: Добавлены мобильные платформы (android, ios)
     url = "https://www.gamerpower.com/api/giveaways?platform=pc,android,ios"
     try:
         data = json.loads(http_get(url, timeout=30).decode("utf-8", "ignore"))
@@ -357,41 +381,33 @@ def fetch_gamerpower():
 # ============================ RSS Генератор ============================
 
 def generate_rss(db: SeenDB):
-    """v5.14.0: Генерирует RSS-ленту для Дзена и других агрегаторов."""
     posts = db.get_recent_posts(20)
-    if not posts:
-        return
-
     rss_items = []
-    for title, text, link, image_url, pub_date in posts:
-        # Конвертируем время в формат RFC 822 для RSS
-        try:
-            dt = datetime.fromisoformat(pub_date)
-            pub_rfc = format_datetime(dt)
-        except:
-            pub_rfc = format_datetime(datetime.now(timezone.utc))
+    
+    if posts:
+        for title, text, link, image_url, pub_date in posts:
+            try:
+                dt = datetime.fromisoformat(pub_date)
+                pub_rfc = format_datetime(dt)
+            except:
+                pub_rfc = format_datetime(datetime.now(timezone.utc))
 
-        # Экранируем HTML
-        safe_title = html.escape(title)
-        safe_text = html.escape(text)
-        safe_link = html.escape(link)
-        safe_img = html.escape(image_url) if image_url else ""
+            safe_title = html.escape(title)
+            safe_text = html.escape(text)
+            safe_link = html.escape(link)
+            safe_img = html.escape(image_url) if image_url else ""
 
-        # Если есть картинка, добавляем её в начало описания
-        if safe_img:
-            content = f'<img src="{safe_img}" /><br/><br/>{safe_text}'
-        else:
-            content = safe_text
+            content = f'<img src="{safe_img}" /><br/><br/>{safe_text}' if safe_img else safe_text
 
-        item = f"""
-        <item>
-            <title>{safe_title}</title>
-            <link>{safe_link}</link>
-            <description><![CDATA[{content}]]></description>
-            <pubDate>{pub_rfc}</pubDate>
-        </item>
-        """
-        rss_items.append(item)
+            item = f"""
+            <item>
+                <title>{safe_title}</title>
+                <link>{safe_link}</link>
+                <description><![CDATA[{content}]]></description>
+                <pubDate>{pub_rfc}</pubDate>
+            </item>
+            """
+            rss_items.append(item)
 
     rss_content = f"""<?xml version="1.0" encoding="UTF-8"?>
     <rss version="2.0">
@@ -407,7 +423,7 @@ def generate_rss(db: SeenDB):
     try:
         with open(RSS_FILE, "w", encoding="utf-8") as f:
             f.write(rss_content)
-        print(f"[ok] RSS-лента обновлена: {RSS_FILE} ({len(posts)} постов)")
+        print(f"[ok] RSS-лента обновлена: {RSS_FILE}")
     except Exception as e:
         print(f"[warn] Не удалось сохранить {RSS_FILE}: {e}")
 
@@ -615,12 +631,19 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
                     "title": it.get("name", ""),
                     "discount": dict(),
                     "pct_max": 0,
+                    "final_price_cents": None,
+                    "currency": None,
                 })
                 g["discount"][label] = (
                     f"{fmt_price(orig, it.get('currency', cur))} → "
                     f"{fmt_price(final, it.get('currency', cur))} (−{pct}%)"
                 )
                 g["pct_max"] = max(g["pct_max"], pct)
+                
+                # v5.14.1: Запоминаем цену в рублях для истории
+                if label == "Россия":
+                    g["final_price_cents"] = final
+                    g["currency"] = "RUB"
 
     out = list()
     for appid, g in games.items():
@@ -650,7 +673,17 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
 
         if rating_pct is None:
             print(f"[info] {g['title']}: рейтинг не получен — публикую без проверки (скидка {g['pct_max']}%)")
-            
+
+        # v5.14.1: Проверяем исторический минимум
+        is_lowest = False
+        if g.get("final_price_cents") and g.get("currency"):
+            old_min = seen.get_min_price(appid, g["currency"])
+            if old_min is not None and g["final_price_cents"] <= old_min:
+                is_lowest = True
+                print(f"[info] {g['title']}: ИСТОРИЧЕСКИЙ МИНИМУМ! ({g['final_price_cents']} <= {old_min})")
+            # Обновляем рекорд (запишется в базу при подтверждении)
+            seen.update_min_price(appid, g["final_price_cents"], g["currency"])
+
         out.append({
             "title": g["title"],
             "link": f"https://store.steampowered.com/app/{appid}/",
@@ -659,6 +692,7 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
             "rating": (rating_desc, rating_pct, n_reviews),
             "key": key,
             "pct": g["pct_max"],
+            "is_lowest": is_lowest,
         })
     out.sort(key=lambda d: d["pct"], reverse=True)
     out = out[:limit]
@@ -1010,6 +1044,10 @@ def build_deal_post(rubric: str, deal: dict) -> str:
     
     parts = [f'{e} СКИДКА | {rubric}', "", f"🎮 <b>{deal['title']}</b>", ""]
     
+    # v5.14.1: Бейдж "Исторический минимум"
+    if deal.get("is_lowest"):
+        parts.append("🔥 <b>ИСТОРИЧЕСКИЙ МИНИМУМ!</b> 🔥\n")
+    
     parts.append("💰 <b>Цены:</b>")
     for label, price_str in deal["discount"].items():
         parts.append(f"  • {label}: {price_str}")
@@ -1209,7 +1247,6 @@ def main():
 
     if not queue:
         print("[ok] новых раздач и скидок нет")
-        # Даже если новых постов нет, обновляем RSS (вдруг нужно удалить старые)
         if not dry_run:
             generate_rss(seen)
         return
@@ -1229,7 +1266,6 @@ def main():
         if kind == "mystery" and not link:
             link = EPIC_FREE_GAMES_URL
 
-        # --- Гибкая логика отложки ---
         pub_slot = get_publish_slot(rubric)
         sched_key = f"__sched:{pub_slot:%Y-%m-%d}" if pub_slot is not None else ""
         
@@ -1243,7 +1279,6 @@ def main():
                 print(f"[info] публикация в отложку на {pub_slot.strftime('%d.%m %H:%M')} МСК")
             else:
                 print("[info] публикация сразу")
-        # ---------------------------------------
 
         if kind in ("giveaway", "mystery") and link:
             if not check_url_alive(link):
@@ -1304,7 +1339,6 @@ def main():
                 seen.add(sched_key) 
             update_health(post_title=obj.get("title", ""), post_source=rubric)
             
-            # v5.14.0: Сохраняем пост для RSS-ленты
             seen.log_post(
                 title=obj.get("title", ""),
                 text=text,
@@ -1343,7 +1377,6 @@ def main():
         if POST_DELAY_SECONDS:
             time.sleep(POST_DELAY_SECONDS)
 
-    # v5.14.0: Генерируем RSS-ленту после публикации
     if not dry_run:
         generate_rss(seen)
 
