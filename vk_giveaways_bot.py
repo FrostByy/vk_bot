@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.13.24 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.14.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.13.24: Удален сломанный прямой парсер Epic Games (HTTP 400).
-Возвращена публикация через основной токен сообщества (token) 
-вместо user_token, так как ВК блокирует постинг из-под пользовательских токенов.
+Начиная с v5.14.0: 
+1. Добавлена поддержка мобильных игр (Android/iOS) через GamerPower.
+2. Генерация RSS-ленты (feed.xml) для автоматического импорта постов в Дзен.
 """
 
 import os
@@ -25,7 +25,7 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
-from email.utils import parsedate_to_datetime
+from email.utils import parsedate_to_datetime, format_datetime
 from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 
@@ -59,6 +59,7 @@ ONLY_FRESH_DAYS = 14
 DB_FILE = "bot.db"
 HEALTH_FILE = "health.json"
 RATINGS_FILE = "ratings_cache.json"
+RSS_FILE = "feed.xml"
 RATING_TTL_DAYS = 7
 
 CTA_TEXTS = [
@@ -137,6 +138,16 @@ class SeenDB:
         self.db_path = db_path
         self.conn = sqlite3.connect(db_path)
         self.conn.execute("CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY)")
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS published_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT,
+                text TEXT,
+                link TEXT,
+                image_url TEXT,
+                published_at DATETIME
+            )
+        """)
         self.conn.commit()
         
         if db_path != ":memory:":
@@ -175,6 +186,22 @@ class SeenDB:
         cursor.execute("SELECT COUNT(*) FROM seen")
         return cursor.fetchone()[0]
 
+    def log_post(self, title: str, text: str, link: str, image_url: str):
+        now_utc = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "INSERT INTO published_posts (title, text, link, image_url, published_at) VALUES (?, ?, ?, ?, ?)",
+            (title, text, link, image_url, now_utc)
+        )
+        self.conn.commit()
+        # Оставляем только последние 50 постов, чтобы база не разрасталась
+        self.conn.execute("DELETE FROM published_posts WHERE id NOT IN (SELECT id FROM published_posts ORDER BY id DESC LIMIT 50)")
+        self.conn.commit()
+
+    def get_recent_posts(self, limit=20):
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT title, text, link, image_url, published_at FROM published_posts ORDER BY id DESC LIMIT ?", (limit,))
+        return cursor.fetchall()
+
 
 # ============================ HTTP ============================
 
@@ -207,27 +234,21 @@ def check_url_alive(url: str) -> bool:
 # ============================ Отложка ============================
 
 def get_publish_slot(rubric: str):
-    """v5.13.22: Гибкое расписание.
-    Epic -> всегда 19:00.
-    Остальные -> сразу (если 10-21ч), иначе 10:00 следующего дня."""
     tz = ZoneInfo(SCHEDULE_TZ)
     now = datetime.now(tz)
     
     if not PUBLISH_SCHEDULED:
         return None
 
-    # 1. Epic Games всегда в 19:00
     if rubric == "Epic Games Store":
         slot = now.replace(hour=POST_HOUR, minute=POST_MINUTE, second=0, microsecond=0)
         if slot <= now + timedelta(minutes=SLOT_MARGIN_MINUTES):
             slot += timedelta(days=1)
         return slot
     
-    # 2. Остальные: с 10:00 до 21:00 публикуем сразу
     if 10 <= now.hour < 21:
         return None
     
-    # 3. Ночью откладываем до 10 утра
     if now.hour >= 21:
         return (now + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
     else:
@@ -304,7 +325,8 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
 # ============================ GamerPower API ============================
 
 def fetch_gamerpower():
-    url = "https://www.gamerpower.com/api/giveaways?platform=pc"
+    # v5.14.0: Добавлены мобильные платформы (android, ios)
+    url = "https://www.gamerpower.com/api/giveaways?platform=pc,android,ios"
     try:
         data = json.loads(http_get(url, timeout=30).decode("utf-8", "ignore"))
     except Exception as e:
@@ -331,6 +353,64 @@ def fetch_gamerpower():
         })
     print(f"[ok] GamerPower — записей: {len(items)}")
     return items
+
+# ============================ RSS Генератор ============================
+
+def generate_rss(db: SeenDB):
+    """v5.14.0: Генерирует RSS-ленту для Дзена и других агрегаторов."""
+    posts = db.get_recent_posts(20)
+    if not posts:
+        return
+
+    rss_items = []
+    for title, text, link, image_url, pub_date in posts:
+        # Конвертируем время в формат RFC 822 для RSS
+        try:
+            dt = datetime.fromisoformat(pub_date)
+            pub_rfc = format_datetime(dt)
+        except:
+            pub_rfc = format_datetime(datetime.now(timezone.utc))
+
+        # Экранируем HTML
+        safe_title = html.escape(title)
+        safe_text = html.escape(text)
+        safe_link = html.escape(link)
+        safe_img = html.escape(image_url) if image_url else ""
+
+        # Если есть картинка, добавляем её в начало описания
+        if safe_img:
+            content = f'<img src="{safe_img}" /><br/><br/>{safe_text}'
+        else:
+            content = safe_text
+
+        item = f"""
+        <item>
+            <title>{safe_title}</title>
+            <link>{safe_link}</link>
+            <description><![CDATA[{content}]]></description>
+            <pubDate>{pub_rfc}</pubDate>
+        </item>
+        """
+        rss_items.append(item)
+
+    rss_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+        <channel>
+            <title>VK Giveaways Bot Feed</title>
+            <link>https://vk.com/newsdg</link>
+            <description>Раздачи игр и скидки Steam</description>
+            <language>ru</language>
+            {''.join(rss_items)}
+        </channel>
+    </rss>
+    """
+    try:
+        with open(RSS_FILE, "w", encoding="utf-8") as f:
+            f.write(rss_content)
+        print(f"[ok] RSS-лента обновлена: {RSS_FILE} ({len(posts)} постов)")
+    except Exception as e:
+        print(f"[warn] Не удалось сохранить {RSS_FILE}: {e}")
+
 
 # ============================ Кэш рейтингов ============================
 
@@ -615,6 +695,7 @@ STORE_LINK_PATTERNS = [
     r'https?://(?:www\.)?humblebundle\.com/(?:games|store|bundle)/[^\s"\'<>()]+',
     r'https?://store\.playstation\.com/[^\s"\'<>()]+',
     r'https?://[^\s"\'<>()]*itch\.io/[^\s"\'<>()]+',
+    r'https?://(?:play\.google\.com|apps\.apple\.com)/[^\s"\'<>()]+',
 ]
 
 GENERIC_STORE_LINKS = (
@@ -625,7 +706,7 @@ GENERIC_STORE_LINKS = (
 STORE_DOMAINS = (
     "store.epicgames.com", "store.steampowered.com",
     "gog.com", "humblebundle.com", "store.playstation.com",
-    "itch.io",
+    "itch.io", "play.google.com", "apps.apple.com",
 )
 
 def find_store_link(article_url: str) -> str:
@@ -883,7 +964,7 @@ def is_free_weekend(item: dict) -> bool:
 
 def is_epic_mystery(item: dict) -> bool:
     text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
-    return any(m in text for m in MYSTERY_MARKERS) or "mystery" in text
+    return any(m in text for m in MYSTERY_MARKERS)
 
 def build_mystery_post(rubric: str, item: dict) -> str:
     e = EMOJI.get(rubric, "\U0001F381")
@@ -982,7 +1063,15 @@ def publish(token: str, group_id: str, text: str, link: str = "",
         except Exception as e:
             print(f"[warn] пост с картинкой не удался: {e} — публикую без неё")
     
-    # v5.13.21: НЕ передаем link в attachments, чтобы не было дубля.
+    if link:
+        try:
+            return _try_post(link)
+        except Exception as e:
+            if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
+                print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
+            else:
+                raise
+    
     return _try_post("")
 
 # ============================ Дедупликация ============================
@@ -1120,6 +1209,9 @@ def main():
 
     if not queue:
         print("[ok] новых раздач и скидок нет")
+        # Даже если новых постов нет, обновляем RSS (вдруг нужно удалить старые)
+        if not dry_run:
+            generate_rss(seen)
         return
 
     queue.sort(key=lambda x: {"mystery": 0, "deal": 1, "giveaway": 2}[x[1]])
@@ -1137,11 +1229,10 @@ def main():
         if kind == "mystery" and not link:
             link = EPIC_FREE_GAMES_URL
 
-        # --- v5.13.22: Гибкая логика отложки ---
+        # --- Гибкая логика отложки ---
         pub_slot = get_publish_slot(rubric)
         sched_key = f"__sched:{pub_slot:%Y-%m-%d}" if pub_slot is not None else ""
         
-        # Если слот на сегодня уже занят, публикуем этот пост сразу
         if pub_slot is not None and sched_key in seen:
             print("[info] отложка на сегодня уже занята — публикую этот пост сразу")
             pub_slot = None
@@ -1206,13 +1297,21 @@ def main():
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
         try:
-            # v5.13.24: Возвращаем token для постинга, так как user_token не имеет прав на отложку/постинг в группы
-            pid, in_schedule = publish(token, group_id, text, link, photo_att,
+            pid, in_schedule = publish(user_token or token, group_id, text, link, photo_att,
                                        publish_date=pub_slot)
             seen.add(key)
             if pub_slot is not None and sched_key:
                 seen.add(sched_key) 
             update_health(post_title=obj.get("title", ""), post_source=rubric)
+            
+            # v5.14.0: Сохраняем пост для RSS-ленты
+            seen.log_post(
+                title=obj.get("title", ""),
+                text=text,
+                link=link,
+                image_url=img_url
+            )
+            
             if in_schedule:
                 when = f" (выйдет {pub_slot.strftime('%d.%m %H:%M')} МСК)"
             else:
@@ -1243,6 +1342,10 @@ def main():
                 pass
         if POST_DELAY_SECONDS:
             time.sleep(POST_DELAY_SECONDS)
+
+    # v5.14.0: Генерируем RSS-ленту после публикации
+    if not dry_run:
+        generate_rss(seen)
 
 if __name__ == "__main__":
     try:
