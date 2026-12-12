@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.14.1 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.14.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.14.1: 
+Начиная с v5.14.2: 
 1. Добавлена поддержка мобильных игр (Android/iOS) через GamerPower.
 2. Генерация RSS-ленты (feed.xml) для автоматического импорта постов в Дзен.
 3. Внедрено отслеживание исторических минимумов цен (Price History).
+4. Автоматическое создание и прикрепление опросов (VK Polls) к постам со скидками.
 """
 
 import os
@@ -62,6 +63,8 @@ HEALTH_FILE = "health.json"
 RATINGS_FILE = "ratings_cache.json"
 RSS_FILE = "feed.xml"
 RATING_TTL_DAYS = 7
+
+ENABLE_POLLS = True  # v5.14.2: Включатель опросов
 
 CTA_TEXTS = [
     "Забрал? Плюсни 👍 — так я пойму, что постить чаще.",
@@ -210,7 +213,6 @@ class SeenDB:
         cursor.execute("SELECT title, text, link, image_url, published_at FROM published_posts ORDER BY id DESC LIMIT ?", (limit,))
         return cursor.fetchall()
 
-    # --- v5.14.1: Методы для истории цен ---
     def get_min_price(self, appid: str, currency: str):
         cursor = self.conn.cursor()
         cursor.execute("SELECT min_price_cents FROM price_history WHERE appid = ? AND currency = ?", (str(appid), currency))
@@ -640,7 +642,6 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
                 )
                 g["pct_max"] = max(g["pct_max"], pct)
                 
-                # v5.14.1: Запоминаем цену в рублях для истории
                 if label == "Россия":
                     g["final_price_cents"] = final
                     g["currency"] = "RUB"
@@ -674,14 +675,12 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
         if rating_pct is None:
             print(f"[info] {g['title']}: рейтинг не получен — публикую без проверки (скидка {g['pct_max']}%)")
 
-        # v5.14.1: Проверяем исторический минимум
         is_lowest = False
         if g.get("final_price_cents") and g.get("currency"):
             old_min = seen.get_min_price(appid, g["currency"])
             if old_min is not None and g["final_price_cents"] <= old_min:
                 is_lowest = True
                 print(f"[info] {g['title']}: ИСТОРИЧЕСКИЙ МИНИМУМ! ({g['final_price_cents']} <= {old_min})")
-            # Обновляем рекорд (запишется в базу при подтверждении)
             seen.update_min_price(appid, g["final_price_cents"], g["currency"])
 
         out.append({
@@ -912,6 +911,22 @@ def vk_api(method: str, token: str, max_attempts: int = 3, **params):
             raise
     raise RuntimeError(f"VK API {method}: исчерпаны все попытки")
 
+# v5.14.2: Функция создания опроса
+def create_vk_poll(token: str, group_id: str, question: str, answers: list) -> str:
+    """Создает опрос в сообществе и возвращает attachment_id (poll-xxx_yyy)."""
+    try:
+        answers_json = [{"text": a} for a in answers]
+        resp = vk_api("polls.create", token,
+                      owner_id=-int(group_id),
+                      question=question,
+                      answers=json.dumps(answers_json),
+                      is_anonymous=1)
+        poll_id = resp["id"]
+        return f"poll-{group_id}_{poll_id}"
+    except Exception as e:
+        print(f"[warn] Не удалось создать опрос: {e}")
+        return ""
+
 # ============================ Дедлайн и заголовок ============================
 
 MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня",
@@ -1044,7 +1059,6 @@ def build_deal_post(rubric: str, deal: dict) -> str:
     
     parts = [f'{e} СКИДКА | {rubric}', "", f"🎮 <b>{deal['title']}</b>", ""]
     
-    # v5.14.1: Бейдж "Исторический минимум"
     if deal.get("is_lowest"):
         parts.append("🔥 <b>ИСТОРИЧЕСКИЙ МИНИМУМ!</b> 🔥\n")
     
@@ -1081,8 +1095,17 @@ def vk_post(token: str, group_id: str, message: str, attachments: str = "",
     return resp["post_id"]
 
 def publish(token: str, group_id: str, text: str, link: str = "",
-            photo_att: str = "", publish_date: datetime = None) -> tuple:
+            photo_att: str = "", poll_att: str = "", publish_date: datetime = None) -> tuple:
     vk_text = text.replace("<b>", "").replace("</b>", "")
+
+    # Собираем все вложения в одну строку через запятую
+    attachments = []
+    if photo_att:
+        attachments.append(photo_att)
+    if poll_att:
+        attachments.append(poll_att)
+    
+    att_str = ",".join(attachments)
 
     def _try_post(attach: str) -> tuple:
         try:
@@ -1095,11 +1118,11 @@ def publish(token: str, group_id: str, text: str, link: str = "",
                 return pid, False
             raise e
 
-    if photo_att:
+    if att_str:
         try:
-            return _try_post(photo_att)
+            return _try_post(att_str)
         except Exception as e:
-            print(f"[warn] пост с картинкой не удался: {e} — публикую без неё")
+            print(f"[warn] пост с вложениями не удался: {e} — пробую без них")
     
     if link:
         try:
@@ -1318,12 +1341,23 @@ def main():
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
 
+        # v5.14.2: Создаем опрос для скидок
+        poll_att = ""
+        if ENABLE_POLLS and kind == "deal" and not dry_run:
+            q_title = "Берём эту игру?"
+            q_answers = ["Да", "Нет", "Уже есть"]
+            poll_att = create_vk_poll(user_token or token, group_id, q_title, q_answers)
+            if poll_att:
+                print(f"[ok] опрос прикреплен: {poll_att}")
+
         if dry_run:
             print("=" * 60)
             print(f"[RUBRIC] {rubric} ({kind})")
             print(text)
             print(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
             print(f"[IMAGE] {img_url if img_bytes else '(картинку найти не удалось)'}")
+            if poll_att:
+                print(f"[POLL] {poll_att}")
             if pub_slot is not None:
                 print(f"[info] (dry-run) пост ушёл бы в отложку на {pub_slot.strftime('%d.%m %H:%M')} МСК")
             else:
@@ -1332,7 +1366,7 @@ def main():
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
         try:
-            pid, in_schedule = publish(user_token or token, group_id, text, link, photo_att,
+            pid, in_schedule = publish(user_token or token, group_id, text, link, photo_att, poll_att,
                                        publish_date=pub_slot)
             seen.add(key)
             if pub_slot is not None and sched_key:
