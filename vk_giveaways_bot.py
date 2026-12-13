@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.15.3 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.15.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.15.3: 
-1. Добавлено сокращение ссылок (через ВК API utils.getShortLink или is.gd).
-2. Раздачи группируются по платформам (Epic: пачкой, Steam: по одной).
-3. Тексты постов вынесены в шаблоны (TEMPLATE_...). Их можно менять.
+Начиная с v5.15.4: 
+1. Исправлен баг UnboundLocalError с title_for_img.
+2. Сокращение ссылок перенесено ПОСЛЕ скачивания картинок, чтобы не ломать og:image.
 """
 
 import os
@@ -34,7 +33,6 @@ from zoneinfo import ZoneInfo
 
 # --- ШАБЛОНЫ ПОСТОВ (можете менять текст и эмодзи) ---
 
-# Шаблон для скидок Steam
 TEMPLATE_DEAL = """🔥 СКИДКА | {rubric}
 
 🎮 <b>{title}</b>
@@ -50,7 +48,6 @@ TEMPLATE_DEAL = """🔥 СКИДКА | {rubric}
 
 #скидка #игры"""
 
-# Шаблон для ОДНОЙ раздачи (например, Steam или GOG)
 TEMPLATE_GIVEAWAY_SINGLE = """Новая раздача в {rubric}
 
 <b>{title}</b> — {summary}
@@ -60,7 +57,6 @@ TEMPLATE_GIVEAWAY_SINGLE = """Новая раздача в {rubric}
 
 #раздача #халява"""
 
-# Шаблон для ПАЧКИ раздач (например, 2 игры в Epic)
 TEMPLATE_GIVEAWAY_MULTI = """{count} Новые раздачи в {rubric}
 
 {items}
@@ -69,12 +65,10 @@ TEMPLATE_GIVEAWAY_MULTI = """{count} Новые раздачи в {rubric}
 
 #раздача #халява"""
 
-# Шаблон для одной игры внутри пачки (используется в MULTI)
 TEMPLATE_GIVEAWAY_ITEM = """<b>{title}</b>
 {summary}
 {link}"""
 
-# Шаблон для тайных раздач Epic (Mystery Game)
 TEMPLATE_MYSTERY = """{emoji} ТАЙНАЯ РАЗДАЧА | {rubric}
 
 ▸ Mystery Game
@@ -323,13 +317,9 @@ def check_url_alive(url: str) -> bool:
     except Exception:
         return True
 
-# v5.15.3: Функция сокращения ссылок
 def shorten_url(url: str, token: str) -> str:
-    """Сокращает ссылку через ВК API (vk.cc) или is.gd."""
     if not url or not url.startswith("http"):
         return url
-        
-    # 1. Пробуем официальный ВК API
     try:
         resp = vk_api("utils.getShortLink", token, url=url)
         if "short_url" in resp:
@@ -338,7 +328,6 @@ def shorten_url(url: str, token: str) -> str:
     except Exception as e:
         print(f"[warn] ВК не сократил ссылку: {e}")
 
-    # 2. Пробуем is.gd (бесплатно, без токенов)
     try:
         req = urllib.request.Request(f"https://is.gd/create.php?format=simple&url={urllib.parse.quote(url)}",
                                      headers={"User-Agent": UA})
@@ -1493,16 +1482,18 @@ def main():
             text = build_deal_post(rubric, obj)
             key = obj["key"]
             link = obj['link']
+            title_for_img = obj.get("title", "")
         elif kind == "mystery":
             text = build_mystery_post(rubric, obj)
             key = obj["_mkey"]
             link = obj.get("link", EPIC_FREE_GAMES_URL)
+            title_for_img = obj.get("title", "")
         else: # giveaway_group
             items = obj
             text = build_giveaway_post(rubric, items)
-            # Ключ для дедупликации - берем ключ первой игры (или хэш всех)
             key = f"group:{item_key(items[0])}"
             link = items[0].get('link', '')
+            title_for_img = items[0]['title']
 
         pub_slot = get_publish_slot(rubric)
         sched_key = f"__sched:{pub_slot:%Y-%m-%d}" if pub_slot is not None else ""
@@ -1518,7 +1509,7 @@ def main():
             else:
                 print("[info] публикация сразу")
 
-        # Сокращение ссылок (v5.15.3)
+        # 1. Раскрываем ссылки для групп, чтобы скачать по ним картинку
         if kind == "giveaway_group" and link:
             for it in items:
                 l = it.get('link', '')
@@ -1529,27 +1520,15 @@ def main():
                     else:
                         extracted = find_store_links(l)
                         if extracted: it['link'] = extracted[0]
-                it['link'] = shorten_url(it.get('link', ''), token)
-            text = build_giveaway_post(rubric, items)
             link = items[0].get('link', '')
-        elif kind == "mystery" and link:
-            if not check_url_alive(link):
-                print(f"[skip] {obj.get('title', '')[:40]} — битая ссылка, пропускаю пост")
-                continue
-            link = shorten_url(link, token)
-            obj['link'] = link
-            text = build_mystery_post(rubric, obj)
-        else:
-            link = shorten_url(link, token)
-            obj['link'] = link
-            text = build_deal_post(rubric, obj)
 
-        # Проверка ссылки для групп (только для первой)
-        if kind == "giveaway_group" and link:
+        # 2. Проверка ссылки (для групп проверяем первую)
+        if kind in ("giveaway_group", "mystery") and link:
             if not check_url_alive(link):
-                print(f"[skip] {items[0].get('title', '')[:40]} — битая ссылка, пропускаю пост")
+                print(f"[skip] {title_for_img[:40]} — битая ссылка, пропускаю пост")
                 continue
 
+        # 3. Скачиваем картинку ПО ОРИГИНАЛЬНОЙ ССЫЛКЕ
         img_url = obj.get("image_url", "") if kind != "giveaway_group" else items[0].get("image_url", "")
         if not img_url and link:
             img_url = fetch_page_image(link)
@@ -1567,11 +1546,25 @@ def main():
                         discount_text = f"-{obj['pct']}%"
                     elif kind in ("giveaway_group", "mystery"):
                         discount_text = "FREE"
-                    title_for_img = items[0]['title'] if kind == "giveaway_group" else obj.get("title", "")
                     img_bytes = brand_image(img_bytes, title_for_img, discount_text)
                 else:
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
+
+        # 4. Сокращаем ссылки для текста поста
+        if kind == "giveaway_group":
+            for it in items:
+                it['link'] = shorten_url(it.get('link', ''), token)
+            text = build_giveaway_post(rubric, items)
+            link = items[0].get('link', '')
+        elif kind == "mystery":
+            link = shorten_url(link, token)
+            obj['link'] = link
+            text = build_mystery_post(rubric, obj)
+        else:
+            link = shorten_url(link, token)
+            obj['link'] = link
+            text = build_deal_post(rubric, obj)
 
         poll_att = ""
         if ENABLE_POLLS and kind == "deal" and not dry_run:
