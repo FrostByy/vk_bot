@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.14.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.14.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.14.2: 
-1. Добавлена поддержка мобильных игр (Android/iOS) через GamerPower.
-2. Генерация RSS-ленты (feed.xml) для автоматического импорта постов в Дзен.
-3. Внедрено отслеживание исторических минимумов цен (Price History).
-4. Автоматическое создание и прикрепление опросов (VK Polls) к постам со скидками.
+Начиная с v5.14.5: Исправлен баг с неопределенной переменной user_token в функции publish.
 """
 
 import os
@@ -64,7 +60,7 @@ RATINGS_FILE = "ratings_cache.json"
 RSS_FILE = "feed.xml"
 RATING_TTL_DAYS = 7
 
-ENABLE_POLLS = True  # v5.14.2: Включатель опросов
+ENABLE_POLLS = True
 
 CTA_TEXTS = [
     "Забрал? Плюсни 👍 — так я пойму, что постить чаще.",
@@ -240,6 +236,14 @@ def http_get(url: str, timeout: int = 25, headers: dict = None) -> bytes:
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
+def resolve_redirect(url: str) -> str:
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": STEAM_UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.geturl()
+    except Exception:
+        return url
+
 def check_url_alive(url: str) -> bool:
     if not url:
         return True
@@ -352,7 +356,7 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
 # ============================ GamerPower API ============================
 
 def fetch_gamerpower():
-    url = "https://www.gamerpower.com/api/giveaways?platform=pc,android,ios"
+    url = "https://www.gamerpower.com/api/giveaways?platform=pc"
     try:
         data = json.loads(http_get(url, timeout=30).decode("utf-8", "ignore"))
     except Exception as e:
@@ -742,7 +746,7 @@ STORE_DOMAINS = (
     "itch.io", "play.google.com", "apps.apple.com",
 )
 
-def find_store_link(article_url: str) -> str:
+def find_store_links(article_url: str) -> list:
     try:
         page = http_get(article_url, timeout=20,
                         headers={"User-Agent": STEAM_UA,
@@ -750,17 +754,16 @@ def find_store_link(article_url: str) -> str:
                         ).decode("utf-8", "ignore")
     except Exception as e:
         print(f"[warn] статья не открылась: {e}")
-        return ""
-    fallback = ""
+        return []
+        
+    links = []
     for pat in STORE_LINK_PATTERNS:
         for m in re.finditer(pat, page):
             url = m.group(0).rstrip('",;').replace("&amp;", "&")
-            if any(g in url for g in GENERIC_STORE_LINKS):
-                if not fallback:
-                    fallback = url
-            else:
-                return url
-    return fallback
+            if not any(g in url for g in GENERIC_STORE_LINKS):
+                if url not in links:
+                    links.append(url)
+    return links
 
 def to_jpeg(data: bytes) -> bytes:
     try:
@@ -911,9 +914,7 @@ def vk_api(method: str, token: str, max_attempts: int = 3, **params):
             raise
     raise RuntimeError(f"VK API {method}: исчерпаны все попытки")
 
-# v5.14.2: Функция создания опроса
 def create_vk_poll(token: str, group_id: str, question: str, answers: list) -> str:
-    """Создает опрос в сообществе и возвращает attachment_id (poll-xxx_yyy)."""
     try:
         answers_json = [{"text": a} for a in answers]
         resp = vk_api("polls.create", token,
@@ -1046,7 +1047,17 @@ def build_post(rubric: str, item: dict) -> str:
         f"{item.get('title', '')} {item.get('summary', '')}")
     if deadline:
         parts += [deadline, ""]
-    parts.append(item["link"])
+        
+    all_links = item.get("all_links", [])
+    if len(all_links) > 1:
+        parts.append("🎮 <b>Ссылки на игры из раздачи:</b>")
+        for i, l in enumerate(all_links, 1):
+            parts.append(f"{i}. {l}")
+    elif len(all_links) == 1:
+        pass
+    else:
+        parts.append(item.get("link", ""))
+
     parts.append("")
     if cta:
         parts += [cta, ""]
@@ -1074,7 +1085,7 @@ def build_deal_post(rubric: str, deal: dict) -> str:
         elif desc:
             parts.append(f"\n⭐ <b>Отзывы:</b> {desc}")
             
-    parts += ["", deal["link"], ""]
+    parts += [""]
     if cta:
         parts += [cta, ""]
     parts += ["#скидка #игры"]
@@ -1095,45 +1106,40 @@ def vk_post(token: str, group_id: str, message: str, attachments: str = "",
     return resp["post_id"]
 
 def publish(token: str, group_id: str, text: str, link: str = "",
-            photo_att: str = "", poll_att: str = "", publish_date: datetime = None) -> tuple:
+            photo_att: str = "", poll_att: str = "", publish_date: datetime = None, user_token: str = "") -> tuple:
     vk_text = text.replace("<b>", "").replace("</b>", "")
-
-    # Собираем все вложения в одну строку через запятую
+    
     attachments = []
     if photo_att:
         attachments.append(photo_att)
     if poll_att:
         attachments.append(poll_att)
-    
+    if link:
+        attachments.append(link)
+        
     att_str = ",".join(attachments)
 
-    def _try_post(attach: str) -> tuple:
+    def _try_post(use_token: str, attach: str) -> tuple:
         try:
-            pid = vk_post(token, group_id, vk_text, attach, publish_date=publish_date)
+            pid = vk_post(use_token, group_id, vk_text, attach, publish_date=publish_date)
             return pid, publish_date is not None
         except Exception as e:
-            if publish_date is not None:
+            if publish_date is not None and "Method is not available" not in str(e):
                 print(f"[warn] ВК отклонил отложку ({e}) — публикую сразу!")
-                pid = vk_post(token, group_id, vk_text, attach)
+                pid = vk_post(use_token, group_id, vk_text, attach)
                 return pid, False
             raise e
 
-    if att_str:
+    try:
+        return _try_post(token, att_str)
+    except Exception as e:
+        print(f"[warn] Ошибка с токеном сообщества ({e}) — пробую с user_token...")
         try:
-            return _try_post(att_str)
-        except Exception as e:
-            print(f"[warn] пост с вложениями не удался: {e} — пробую без них")
-    
-    if link:
-        try:
-            return _try_post(link)
-        except Exception as e:
-            if "link_photo_sizing_rule" in str(e) or "No photo given" in str(e):
-                print("[warn] ВК не дал сниппет — публикую текстом со ссылкой")
-            else:
-                raise
-    
-    return _try_post("")
+            return _try_post(user_token or token, att_str)
+        except Exception as e2:
+            print(f"[warn] Пост с вложениями не удался: {e2} — пробую без них")
+            
+    return _try_post(token, ""), False
 
 # ============================ Дедупликация ============================
 
@@ -1308,13 +1314,22 @@ def main():
                 print(f"[skip] {obj.get('title', '')[:40]} — битая ссылка, пропускаю пост")
                 continue
 
-        if kind == "giveaway" and link \
-                and not any(d in link for d in STORE_DOMAINS):
-            game_link = find_store_link(link)
-            if game_link:
-                print(f"[ok] ссылка на игру в магазине: {game_link[:90]}")
-                link = game_link
-                obj = dict(obj, link=game_link)
+        if kind == "giveaway" and link:
+            resolved_link = resolve_redirect(link)
+            if any(d in resolved_link for d in STORE_DOMAINS):
+                print(f"[ok] развернута ссылка: {resolved_link[:90]}")
+                link = resolved_link
+                obj = dict(obj, link=link, all_links=[link])
+            else:
+                extracted_links = find_store_links(link)
+                if extracted_links:
+                    print(f"[ok] найдено ссылок на игры: {len(extracted_links)}")
+                    link = extracted_links[0]
+                    obj = dict(obj, link=link, all_links=extracted_links)
+                else:
+                    obj = dict(obj, all_links=[link])
+        else:
+            obj = dict(obj, all_links=[link])
 
         if kind == "giveaway":
             text = build_post(rubric, obj)
@@ -1341,7 +1356,6 @@ def main():
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
 
-        # v5.14.2: Создаем опрос для скидок
         poll_att = ""
         if ENABLE_POLLS and kind == "deal" and not dry_run:
             q_title = "Берём эту игру?"
@@ -1366,8 +1380,9 @@ def main():
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
         try:
-            pid, in_schedule = publish(user_token or token, group_id, text, link, photo_att, poll_att,
-                                       publish_date=pub_slot)
+            # Передаем user_token в publish!
+            pid, in_schedule = publish(token, group_id, text, link, photo_att, poll_att,
+                                       publish_date=pub_slot, user_token=user_token)
             seen.add(key)
             if pub_slot is not None and sched_key:
                 seen.add(sched_key) 
