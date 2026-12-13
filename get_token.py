@@ -9,8 +9,8 @@ import base64
 import hashlib
 import json
 import secrets
-import ssl
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -19,7 +19,7 @@ REDIRECT_URI = "https://example.com/auth"
 SCOPES = "wall photos groups offline"     # offline = токен без срока жизни
 PKCE_FILE = "pkce.json"
 
-SSL_CONTEXT = ssl._create_unverified_context()
+# SSL_CONTEXT удален: проверка сертификатов id.vk.com обязательна.
 
 
 def print_id_url(prompt: str):
@@ -81,7 +81,8 @@ def stage_exchange():
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=30, context=SSL_CONTEXT) as r:
+        # context=SSL_CONTEXT удален — используется безопасное соединение по умолчанию
+        with urllib.request.urlopen(req, timeout=30) as r:
             resp = json.loads(r.read())
     except urllib.error.HTTPError as e:
         print("HTTP", e.code, e.read().decode("utf-8", "ignore"))
@@ -89,9 +90,16 @@ def stage_exchange():
 
     print(json.dumps(resp, indent=2, ensure_ascii=False))
     if "access_token" in resp:
-        print("\nВАШ ТОКЕН:", resp["access_token"])
-        print("Scope:", resp.get("scope", "—"))
-        print("Вставьте его в run_bot.bat в строку VK_USER_TOKEN.")
+        print("\n" + "="*50)
+        print("УСПЕХ! СОХРАНИТЕ ЭТИ ДАННЫЕ В GITHUB SECRETS:")
+        print("="*50)
+        print(f"\n1. VK_TOKEN_USER (пользовательский токен):\n{resp['access_token']}")
+        
+        if "refresh_token" in resp:
+            print(f"\n2. VK_REFRESH_TOKEN (для авто-обновления):\n{resp['refresh_token']}")
+        if device_id:
+            print(f"\n3. VK_DEVICE_ID:\n{device_id}")
+        print("\nТакже можете вставить access_token в локальный run_bot.bat (VK_USER_TOKEN).")
 
 
 if __name__ == "__main__":

@@ -9,8 +9,14 @@ LOGO_FILE = "logo.png"
 
 def generate_test_image():
     print("Скачиваем картинку...")
-    req = urllib.request.Request(TEST_IMAGE_URL, headers={'User-Agent': 'Mozilla/5.0'})
-    image_data = urllib.request.urlopen(req).read()
+    try:
+        req = urllib.request.Request(TEST_IMAGE_URL, headers={'User-Agent': 'Mozilla/5.0'})
+        # Добавлен timeout, чтобы скрипт не завис
+        with urllib.request.urlopen(req, timeout=15) as r:
+            image_data = r.read()
+    except Exception as e:
+        print(f"[ERR] Не удалось скачать картинку: {e}")
+        return
     
     # Открываем картинку и переводим в RGBA
     img = Image.open(io.BytesIO(image_data)).convert("RGBA")
@@ -32,9 +38,15 @@ def generate_test_image():
 
     draw = ImageDraw.Draw(img)
     
-    # 3. Рисуем современную плашку скидки (закругленная + белая обводка)
-    draw.rounded_rectangle([(20, 20), (160, 80)], radius=10, fill=(220, 20, 20, 255), outline=(255, 255, 255, 255), width=3)
-    draw.text((35, 23), "-90%", font=font_big, fill=(255, 255, 255, 255))
+    # 3. Рисуем современную плашку скидки (динамическая ширина)
+    discount_text = "-90%"
+    bbox = draw.textbbox((0, 0), discount_text, font=font_big)
+    text_w = bbox[2] - bbox[0]
+    
+    # Вычисляем ширину плашки на основе текста
+    box_width = max(140, text_w + 30) 
+    draw.rounded_rectangle([(20, 20), (20 + box_width, 80)], radius=10, fill=(220, 20, 20, 255), outline=(255, 255, 255, 255), width=3)
+    draw.text((35, 23), discount_text, font=font_big, fill=(255, 255, 255, 255))
     
     # 4. Вставляем логотип (делаем его круглым)
     try:
@@ -42,27 +54,24 @@ def generate_test_image():
         logo_size = (80, 80)
         logo = logo.resize(logo_size, Image.Resampling.LANCZOS)
         
-        # Создаем круглую маску для логотипа
         mask = Image.new('L', logo_size, 0)
         draw_mask = ImageDraw.Draw(mask)
         draw_mask.ellipse((0, 0) + logo_size, fill=255)
         
-        # Координаты для правого верхнего угла
         logo_x = width - logo_size[0] - 20
         logo_y = 20
         
-        # Накладываем логотип
         img.paste(logo, (logo_x, logo_y), mask=mask)
-        # Добавляем тонкую белую обводку вокруг логотипа
         draw.ellipse([(logo_x, logo_y), (logo_x + logo_size[0], logo_y + logo_size[1])], outline=(255, 255, 255, 200), width=2)
     except Exception as e:
         print(f"[WARN] Не удалось вставить логотип: {e}")
 
-    # 5. Пишем название игры с легкой тенью
+    # 5. Пишем название игры с легкой тенью (с обрезкой)
     title = "CYBERPUNK 2077"
-    # Тень
+    if len(title) > 40:
+        title = title[:37] + "..."
+        
     draw.text((21, height - 54), title, font=font_small, fill=(0, 0, 0, 150))
-    # Основной текст
     draw.text((20, height - 55), title, font=font_small, fill=(255, 255, 255, 255))
 
     # 6. Сохраняем

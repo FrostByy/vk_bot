@@ -1,9 +1,12 @@
 @echo off
 cd /d C:\Users\FrostByy\Desktop\vk_bot
+
 set VK_TOKEN=vk1.a.tAEvt9phnzAtqW131n0W0Ut7mq5fm-xZgy41BSIPgtaEAlZeFxqQwZKhVX6lAWSLXYb3ZP6g3Npu30OJ-SQ2-c_lR9BlE2fqxBzkrON3D3g5S7sKw_U7Gen16xddLjH3QvYi_ISncCQcdZZV-4PdHJzg8CyUVFCHSMqE-Uats5RuQ6lQQ-uw-x_MK9uXXNaAPO5uHVOz4tqdXcYcKiPqsg
 set VK_GROUP_ID=170787512
 set VK_USER_TOKEN=vk1.a.1uE0PXT-rXekXl_TTIelKAuMUKgr8pYMgkjFLNaUQiEuCd8Wa7FFIsVMh_mA3AeSq8NygdZIRznwTRK2cAk14JugpVRrrk8h4kPocSV1gH18yHRPRIDMnyO36r-5s5UFbZ3mUj3KNE1uufEa7e-HDUWtznHg3OlX8IdwScPvkgYMxV9_Mw8BXgwMWHvL7I3lWGlXRZBgnz-uDGbJlz2GbQ
-C:\Users\FrostByy\.local\bin\python3.15.exe vk_giveaways_bot.py
-VK_REFRESH_TOKEN=<значение из секрета VK_REFRESH_TOKEN>
-VK_DEVICE_ID=TWrEc2OziYO-OWf6xMyA8BkCsTQn7GTKh39pAAWlYJ5OibJBgqa2B-Gbchweq60jfOUqKkFL_PoClAj4nc-LFA
+set VK_REFRESH_TOKEN=ВСТАВЬТЕ_СЮДА_ВАШ_REFRESH_ТОКЕН_ЕСЛИ_НУЖНО
+set VK_DEVICE_ID=TWrEc2OziYO-OWf6xMyA8BkCsTQn7GTKh39pAAWlYJ5OibJBgqa2B-Gbchweq60jfOUqKkFL_PoClAj4nc-LFA
+
+python vk_giveaways_bot.py
+
 pause
