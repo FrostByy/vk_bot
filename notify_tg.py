@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""notify_tg.py — дубль постов бота в Telegram-канал (v5.11) и алерты (v5.13.10)."""
+"""notify_tg.py — дубль постов бота в Telegram-канал и алерты (v5.14.6)."""
 
 import os
 import sys
@@ -21,7 +21,9 @@ def configured() -> bool:
     return bool(_env("TG_TOKEN") and _env("TG_CHAT_ID"))
 
 def _call(method: str, chat_id: str, params: dict) -> bool:
+    """POST к Telegram Bot API. True — метод отработал без ошибки."""
     params["chat_id"] = chat_id
+    params["parse_mode"] = "HTML"  # Чтобы <b> работал как жирный шрифт
     for attempt in range(1, 4):
         req = urllib.request.Request(
             TG_API_URL.format(token=_env("TG_TOKEN"), method=method),
@@ -56,12 +58,14 @@ def _upload_photo_bytes(image_bytes: bytes, caption: str) -> bool:
     """Отправляет локальный файл в Telegram (multipart/form-data)."""
     boundary = "----WebKitFormBoundary" + uuid.uuid4().hex
     body = []
-    # Добавляем chat_id
+    # chat_id
     body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{_env('TG_CHAT_ID')}\r\n".encode())
-    # Добавляем подпись (если есть)
+    # parse_mode для подписи
+    body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n".encode())
+    # Подпись (если есть)
     if caption:
         body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:CAPTION_LIMIT]}\r\n".encode())
-    # Добавляем файл
+    # Файл
     body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode())
     body.append(image_bytes)
     body.append(f"\r\n--{boundary}--\r\n".encode())

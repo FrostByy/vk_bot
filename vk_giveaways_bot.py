@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.14.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.14.6 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.14.5: Исправлен баг с неопределенной переменной user_token в функции publish.
+Начиная с v5.14.6: 
+1. Исправлены отступы в блоке отправки в Telegram.
+2. В Telegram добавлена ссылка на игру, если её нет в тексте.
 """
 
 import os
@@ -1379,8 +1381,9 @@ def main():
             continue
 
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
+        
         try:
-            # Передаем user_token в publish!
+            # Передаем user_token в publish
             pid, in_schedule = publish(token, group_id, text, link, photo_att, poll_att,
                                        publish_date=pub_slot, user_token=user_token)
             seen.add(key)
@@ -1400,9 +1403,18 @@ def main():
             else:
                 when = " (запасной веткой, сразу)"
             print(f"[ok] пост #{pid} отправлен{when}: {obj.get('title', '')[:60]}")
+            
+            # --- Отправка в Telegram ---
             try:
                 import inspect as _inspect
                 import notify_tg
+                
+                # Формируем текст для Telegram (добавляем ссылку, если ее нет)
+                tg_text = text
+                all_links = obj.get("all_links", [])
+                if len(all_links) == 1 and all_links[0] not in tg_text:
+                    tg_text += f"\n\n🔗 <b>Ссылка:</b> {all_links[0]}"
+                
                 tg_kwargs = {"image_bytes": img_bytes if img_bytes else None, "image_url": img_url}
                 try:
                     sig = _inspect.signature(notify_tg.send_post)
@@ -1412,9 +1424,10 @@ def main():
                         tg_kwargs["button_url"] = link
                 except Exception:
                     pass
-                notify_tg.send_post(text, **tg_kwargs)
+                notify_tg.send_post(tg_text, **tg_kwargs)
             except Exception as _tg_e:
                 print(f"[tg] сбой отправки в Telegram (не критично): {_tg_e}")
+                
         except Exception as e:
             print(f"[err] пост не опубликован: {e}")
             print("[info] запись НЕ добавлена в БД — бот попробует снова на следующем прогоне")
