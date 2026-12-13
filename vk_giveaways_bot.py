@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.15.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.16.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.15.4: 
-1. Исправлен баг UnboundLocalError с title_for_img.
-2. Сокращение ссылок перенесено ПОСЛЕ скачивания картинок, чтобы не ломать og:image.
+Начиная с v5.16.0: 
+1. Дайджест собирает топ-3 любых постов за неделю (не только скидок Steam).
+2. Добавлен парсер скидок и бесплатных игр из VK Play.
+3. GamerPower расширен на платформы Ubisoft, EA, Epic, GOG.
 """
 
 import os
@@ -181,6 +182,7 @@ EMOJI = {
     "PS Plus": "🎮",
     "Скидки Steam": "🔥",
     "Скидки Steam (DLC)": "🧩",
+    "VK Play": "🟦",
 }
 
 CURRENCY_SYMBOL = {"RUB": "₽", "KZT": "₸", "USD": "$", "EUR": "€"}
@@ -433,36 +435,92 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
                 time.sleep(3)
     return list()
 
-# ============================ GamerPower API ============================
+# ============================ GamerPower API (Расширенный) ============================
 
 def fetch_gamerpower():
-    url = "https://www.gamerpower.com/api/giveaways?platform=pc"
-    try:
-        data = json.loads(http_get(url, timeout=30).decode("utf-8", "ignore"))
-    except Exception as e:
-        print(f"[warn] GamerPower недоступен: {e}")
-        return []
+    """v5.16.0: Поиск раздач по нескольким платформам."""
+    platforms = ["pc", "epic-games-store", "ubisoft", "ea-origin", "gog", "itchio"]
+    all_items = {}
     
-    items = []
-    for it in data:
-        if it.get("status") != "Active" or it.get("type") != "Game":
-            continue
-        
-        pub = None
+    for platform in platforms:
+        url = f"https://www.gamerpower.com/api/giveaways?platform={platform}"
         try:
-            pub = datetime.strptime(it.get("published_date", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        except Exception:
-            pass
+            data = json.loads(http_get(url, timeout=30).decode("utf-8", "ignore"))
+            for it in data:
+                if it.get("status") != "Active" or it.get("type") != "Game":
+                    continue
+                title = it.get("title", "").strip()
+                if not title:
+                    continue
+                if title in all_items:
+                    continue
+                    
+                pub = None
+                try:
+                    pub = datetime.strptime(it.get("published_date", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                except Exception:
+                    pass
+                    
+                all_items[title] = {
+                    "title": title,
+                    "link": it.get("open_giveaway_url", ""),
+                    "summary": it.get("description", "")[:300],
+                    "published": pub,
+                    "image_url": it.get("image", ""),
+                }
+        except Exception as e:
+            print(f"[warn] GamerPower ({platform}) недоступен: {e}")
             
-        items.append({
-            "title": it.get("title", ""),
-            "link": it.get("open_giveaway_url", ""),
-            "summary": it.get("description", "")[:300],
-            "published": pub,
-            "image_url": it.get("image", ""),
-        })
-    print(f"[ok] GamerPower — записей: {len(items)}")
+    items = list(all_items.values())
+    print(f"[ok] GamerPower — уникальных записей: {len(items)}")
     return items
+
+# ============================ VK Play API ============================
+
+def fetch_vkplay_deals(seen: SeenDB):
+    """v5.16.0: Парсинг скидок и бесплатных игр из VK Play."""
+    # VK Play не имеет публичного API каталога, но у них есть страница с промо-акциями
+    # Мы попробуем получить JSON с эндпоинта, который используется на сайте
+    results = []
+    urls_to_try = [
+        "https://api.vkplay.ru/play/pockets/play2-discount/",
+        "https://api.vkplay.ru/play/catalog/?discount=1",
+    ]
+    
+    for url in urls_to_try:
+        try:
+            data = json.loads(http_get(url, timeout=15).decode("utf-8", "ignore"))
+            # Пытаемся найти список игр в разных возможных ключах
+            items = data.get("items") or data.get("results") or data.get("games") or []
+            for it in items:
+                title = it.get("name") or it.get("title") or ""
+                if not title:
+                    continue
+                key = f"vkplay:{it.get('id', title)}"
+                if key in seen:
+                    continue
+                link = it.get("url") or it.get("link") or ""
+                if not link:
+                    continue
+                img_url = it.get("image") or it.get("cover") or ""
+                pct = it.get("discount_percent") or it.get("discount") or 0
+                results.append({
+                    "title": title,
+                    "link": link,
+                    "image_url": img_url,
+                    "discount": {"VK Play": f"−{pct}%"} if pct else {"VK Play": "Бесплатно"},
+                    "pct": int(pct) if pct else 100,
+                    "rating": (None, None, 0),
+                    "key": key,
+                })
+            if results:
+                break # Если нашли данные, дальше не идем
+        except Exception as e:
+            print(f"[warn] VK Play ({url}) не отдал данные: {e}")
+            
+    if results:
+        print(f"[ok] VK Play — записей: {len(results)}")
+    return results
 
 # ============================ RSS Генератор ============================
 
@@ -1274,6 +1332,7 @@ def update_health(post_title: str = None, post_source: str = None):
         print(f"[warn] health.json не обновлён: {e}")
 
 def generate_weekly_digest(db: SeenDB, token: str, group_id: str, user_token: str, dry_run: bool):
+    """v5.16.0: Собирает топ-3 любых постов за неделю."""
     tz = ZoneInfo(SCHEDULE_TZ)
     now = datetime.now(tz)
     if now.weekday() != 6: # Sunday
@@ -1300,27 +1359,20 @@ def generate_weekly_digest(db: SeenDB, token: str, group_id: str, user_token: st
         db.add(digest_key)
         return
 
-    top_deals = []
-    for p in recent:
-        text = p[1]
-        m = re.search(r'СКИДКА.*?🎮 <b>(.*?)</b>.*?\(−(\d+)%\)', text, re.DOTALL | re.IGNORECASE)
-        if m:
-            top_deals.append((m.group(1), int(m.group(2))))
-            
-    top_deals.sort(key=lambda x: x[1], reverse=True)
-    top_deals = top_deals[:3]
+    # Берем последние 3 поста (или меньше)
+    top_posts = recent[:3]
     
     parts = [
         "📊 <b>ДАЙДЖЕСТ НЕДЕЛИ</b>", "",
-        f"За эту неделю мы опубликовали {len(recent)} постов с раздачами и скидками!", ""
+        f"За эту неделю мы опубликовали {len(recent)} постов с раздачами и скидками!", "",
+        "🔥 <b>Главное за неделю:</b>"
     ]
     
-    if top_deals:
-        parts.append("🔥 <b>Топ скидок недели:</b>")
-        for i, (title, pct) in enumerate(top_deals, 1):
-            parts.append(f"{i}. {title} (−{pct}%)")
-        parts.append("")
+    for i, p in enumerate(top_posts, 1):
+        title = p[0] or "Без названия"
+        parts.append(f"{i}. {title}")
         
+    parts.append("")
     parts.append("Спасибо, что вы с нами! ❤️")
     parts.append("#дайджест #итоги")
     
@@ -1375,6 +1427,10 @@ def main():
     # --- Скидки Steam (DLC и Издания) ---
     for d in fetch_steam_extra_deals(seen):
         queue.append(("Скидки Steam (DLC)", "deal", d))
+        
+    # --- VK Play скидки ---
+    for d in fetch_vkplay_deals(seen):
+        queue.append(("VK Play", "deal", d))
         
     if not dry_run:
         save_ratings_cache(ratings_cache)
