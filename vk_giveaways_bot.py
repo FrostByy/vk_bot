@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.14.6 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.14.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.14.6: 
-1. Исправлены отступы в блоке отправки в Telegram.
-2. В Telegram добавлена ссылка на игру, если её нет в тексте.
+Начиная с v5.14.7: 
+1. Ссылки всегда добавляются в текст постов (и для Steam-скидок, и для раздач).
+2. Ссылки убраны из attachments, чтобы ВК не выдавал ошибку link_photo_sizing_rule.
 """
 
 import os
@@ -1055,10 +1055,11 @@ def build_post(rubric: str, item: dict) -> str:
         parts.append("🎮 <b>Ссылки на игры из раздачи:</b>")
         for i, l in enumerate(all_links, 1):
             parts.append(f"{i}. {l}")
-    elif len(all_links) == 1:
-        pass
     else:
-        parts.append(item.get("link", ""))
+        # Всегда добавляем ссылку в текст, даже если она одна
+        link_to_add = all_links[0] if all_links else item.get("link", "")
+        if link_to_add:
+            parts.append(f"🔗 <b>Ссылка:</b> {link_to_add}")
 
     parts.append("")
     if cta:
@@ -1088,6 +1089,11 @@ def build_deal_post(rubric: str, deal: dict) -> str:
             parts.append(f"\n⭐ <b>Отзывы:</b> {desc}")
             
     parts += [""]
+    
+    # Добавляем ссылку для Steam-скидок
+    parts.append(f"🔗 <b>Ссылка:</b> {deal['link']}")
+    parts.append("")
+    
     if cta:
         parts += [cta, ""]
     parts += ["#скидка #игры"]
@@ -1116,9 +1122,8 @@ def publish(token: str, group_id: str, text: str, link: str = "",
         attachments.append(photo_att)
     if poll_att:
         attachments.append(poll_att)
-    if link:
-        attachments.append(link)
-        
+    # Убрали link из attachments, так как он теперь в тексте
+    
     att_str = ",".join(attachments)
 
     def _try_post(use_token: str, attach: str) -> tuple:
@@ -1409,12 +1414,7 @@ def main():
                 import inspect as _inspect
                 import notify_tg
                 
-                # Формируем текст для Telegram (добавляем ссылку, если ее нет)
-                tg_text = text
-                all_links = obj.get("all_links", [])
-                if len(all_links) == 1 and all_links[0] not in tg_text:
-                    tg_text += f"\n\n🔗 <b>Ссылка:</b> {all_links[0]}"
-                
+                # Текст уже содержит ссылки, просто передаем его
                 tg_kwargs = {"image_bytes": img_bytes if img_bytes else None, "image_url": img_url}
                 try:
                     sig = _inspect.signature(notify_tg.send_post)
@@ -1424,7 +1424,7 @@ def main():
                         tg_kwargs["button_url"] = link
                 except Exception:
                     pass
-                notify_tg.send_post(tg_text, **tg_kwargs)
+                notify_tg.send_post(text, **tg_kwargs)
             except Exception as _tg_e:
                 print(f"[tg] сбой отправки в Telegram (не критично): {_tg_e}")
                 

@@ -9,13 +9,12 @@ Rotate refresh token в Actions обновит им секрет VK_REFRESH_TOKE
 import json
 import os
 import runpy
-import ssl
 import urllib.request
 
 CLIENT_ID = "54876735"
 BOT_FILE = "vk_giveaways_bot.py"
 RT_FILE = "vk_refresh_new.txt"
-SSL_CONTEXT = ssl._create_unverified_context()
+# SSL_CONTEXT удалён: проверка сертификата id.vk.com обязательна.
 
 
 def refresh_access_token(refresh_token: str, device_id: str) -> dict:
@@ -31,7 +30,8 @@ def refresh_access_token(refresh_token: str, device_id: str) -> dict:
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=30, context=SSL_CONTEXT) as r:
+    # Проверка SSL включена по умолчанию — это безопасно.
+    with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read())
 
 
@@ -56,6 +56,10 @@ def main():
                     with open(RT_FILE, "w", encoding="utf-8") as f:
                         f.write(new_rt)
                     print("[ok] новый refresh-токен сохранён в", RT_FILE)
+                elif new_rt:
+                    print("[info] refresh-токен не изменился — секрет трогать не нужно")
+                else:
+                    print("[warn] ВК не выдал новый refresh-токен — секрет останется прежним")
             else:
                 print("[warn] ВК не дал access_token:",
                       resp.get("error_description", resp))
