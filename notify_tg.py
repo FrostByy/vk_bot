@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""notify_tg.py — дубль постов бота в Telegram-канал и алерты (v5.14.6)."""
+"""notify_tg.py — дубль постов бота в Telegram-канал (с кнопками и опросами)."""
 
 import os
 import sys
@@ -23,7 +23,7 @@ def configured() -> bool:
 def _call(method: str, chat_id: str, params: dict) -> bool:
     """POST к Telegram Bot API. True — метод отработал без ошибки."""
     params["chat_id"] = chat_id
-    params["parse_mode"] = "HTML"  # Чтобы <b> работал как жирный шрифт
+    params["parse_mode"] = "HTML"
     for attempt in range(1, 4):
         req = urllib.request.Request(
             TG_API_URL.format(token=_env("TG_TOKEN"), method=method),
@@ -54,18 +54,17 @@ def _call(method: str, chat_id: str, params: dict) -> bool:
             return False
     return False
 
-def _upload_photo_bytes(image_bytes: bytes, caption: str) -> bool:
+def _upload_photo_bytes(image_bytes: bytes, caption: str, reply_markup: str = "") -> bool:
     """Отправляет локальный файл в Telegram (multipart/form-data)."""
     boundary = "----WebKitFormBoundary" + uuid.uuid4().hex
     body = []
-    # chat_id
     body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{_env('TG_CHAT_ID')}\r\n".encode())
-    # parse_mode для подписи
     body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"parse_mode\"\r\n\r\nHTML\r\n".encode())
-    # Подпись (если есть)
     if caption:
         body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:CAPTION_LIMIT]}\r\n".encode())
-    # Файл
+    if reply_markup:
+        body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"reply_markup\"\r\n\r\n{reply_markup}\r\n".encode())
+    
     body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n".encode())
     body.append(image_bytes)
     body.append(f"\r\n--{boundary}--\r\n".encode())
@@ -94,23 +93,39 @@ def send_alert(text: str) -> bool:
     print(f"[tg] отправка алерта...")
     return _call("sendMessage", admin_id, {"text": text[:4000]})
 
-def send_message(text: str) -> bool:
-    return _call("sendMessage", _env("TG_CHAT_ID"), {"text": text})
+def send_poll(question: str, options: list) -> bool:
+    """Отправляет опрос в канал."""
+    if not configured(): return False
+    params = {
+        "question": question,
+        "options": json.dumps(options),
+        "is_anonymous": True
+    }
+    return _call("sendPoll", _env("TG_CHAT_ID"), params)
 
-def send_post(text: str, image_bytes: bytes = None, image_url: str = "") -> bool:
+def send_message(text: str, reply_markup: str = "") -> bool:
+    params = {"text": text}
+    if reply_markup:
+        params["reply_markup"] = reply_markup
+    return _call("sendMessage", _env("TG_CHAT_ID"), params)
+
+def send_post(text: str, image_bytes: bytes = None, image_url: str = "", reply_markup: str = "") -> bool:
     if not configured(): return False
     if image_bytes:
-        if _upload_photo_bytes(image_bytes, caption=text):
+        if _upload_photo_bytes(image_bytes, caption=text, reply_markup=reply_markup):
             print("[tg] пост отправлен в Telegram (файл + подпись)")
             return True
         print("[tg] sendPhoto (файл) не удался — пробую текстом")
         
     if image_url and len(text) <= CAPTION_LIMIT:
-        if _call("sendPhoto", _env("TG_CHAT_ID"), {"photo": image_url, "caption": text}):
+        params = {"photo": image_url, "caption": text}
+        if reply_markup:
+            params["reply_markup"] = reply_markup
+        if _call("sendPhoto", _env("TG_CHAT_ID"), params):
             print("[tg] пост отправлен в Telegram (URL + подпись)")
             return True
             
-    if send_message(text):
+    if send_message(text, reply_markup):
         print("[tg] пост отправлен в Telegram (текст)")
         return True
     return False

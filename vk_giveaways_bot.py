@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.14.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.15.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.14.7: 
-1. Ссылки всегда добавляются в текст постов (и для Steam-скидок, и для раздач).
-2. Ссылки убраны из attachments, чтобы ВК не выдавал ошибку link_photo_sizing_rule.
+Начиная с v5.15.0: 
+1. Добавлена кнопка "Смотреть трейлер" в Telegram (поиск на YouTube).
+2. Добавлены опросы в Telegram для скидок Steam.
 """
 
 import os
@@ -105,6 +105,9 @@ STEAM_MIN_DISCOUNT = 50
 STEAM_MAX_PER_RUN = 2
 STEAM_MIN_RATING = 70
 
+STEAM_EXTRA_MIN_DISCOUNT = 70
+STEAM_MAX_EXTRA_PER_RUN = 1
+
 BLOCK_WORDS = list()
 
 RUBRIC_FILTERS = {
@@ -128,6 +131,7 @@ EMOJI = {
     "Халява (RU)": "🎁",
     "PS Plus": "🎮",
     "Скидки Steam": "🔥",
+    "Скидки Steam (DLC)": "🧩",
 }
 
 CURRENCY_SYMBOL = {"RUB": "₽", "KZT": "₸", "USD": "$", "EUR": "€"}
@@ -705,6 +709,54 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
         print(f"[ok] Steam скидок к публикации: {len(out)}")
     return out
 
+# ============================ Скидки Steam (DLC и Издания) ============================
+
+DLC_PATTERN = re.compile(
+    r'data-ds-(?:appid|bundleid)="(\d+)".*?'
+    r'<span class="title">([^<]+)</span>.*?'
+    r'<div class="discount_block.*?data-discount="(\d+)".*?'
+    r'<div class="discount_original_price">([^<]+)</div>.*?'
+    r'<div class="discount_final_price">([^<]+)</div>',
+    re.DOTALL
+)
+
+def fetch_steam_extra_deals(seen: SeenDB):
+    results = []
+    for cat_name, cat_id in [("DLC", "21"), ("Издание", "996")]:
+        url = f"https://store.steampowered.com/search/results/?query&start=0&count=10&specials=1&category1={cat_id}&infinite=1"
+        try:
+            data = json.loads(http_get(url, headers={"User-Agent": STEAM_UA}).decode("utf-8", "ignore"))
+            html_str = data.get("search_html", "")
+            for m in DLC_PATTERN.finditer(html_str):
+                item_id = m.group(1)
+                title = html.unescape(m.group(2))
+                pct = int(m.group(3))
+                orig_price = m.group(4).strip()
+                final_price = m.group(5).strip()
+                
+                if pct < STEAM_EXTRA_MIN_DISCOUNT: continue
+                
+                key = f"steam_extra:{item_id}"
+                if key in seen: continue
+                
+                link = f"https://store.steampowered.com/{ 'bundle' if cat_id == '996' else 'app' }/{item_id}/"
+                img_url = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{item_id}/header.jpg"
+                
+                results.append({
+                    "title": f"{title} ({cat_name})",
+                    "link": link,
+                    "image_url": img_url,
+                    "discount": {"Россия": f"{orig_price} → {final_price} (−{pct}%)"},
+                    "pct": pct,
+                    "rating": (None, None, 0),
+                    "key": key,
+                })
+        except Exception as e:
+            print(f"[warn] Steam {cat_name} недоступны: {e}")
+    
+    results.sort(key=lambda x: x["pct"], reverse=True)
+    return results[:STEAM_MAX_EXTRA_PER_RUN]
+
 # ============================ Картинки ============================
 
 OG_IMAGE_RE = re.compile(
@@ -1056,7 +1108,6 @@ def build_post(rubric: str, item: dict) -> str:
         for i, l in enumerate(all_links, 1):
             parts.append(f"{i}. {l}")
     else:
-        # Всегда добавляем ссылку в текст, даже если она одна
         link_to_add = all_links[0] if all_links else item.get("link", "")
         if link_to_add:
             parts.append(f"🔗 <b>Ссылка:</b> {link_to_add}")
@@ -1089,8 +1140,6 @@ def build_deal_post(rubric: str, deal: dict) -> str:
             parts.append(f"\n⭐ <b>Отзывы:</b> {desc}")
             
     parts += [""]
-    
-    # Добавляем ссылку для Steam-скидок
     parts.append(f"🔗 <b>Ссылка:</b> {deal['link']}")
     parts.append("")
     
@@ -1122,8 +1171,7 @@ def publish(token: str, group_id: str, text: str, link: str = "",
         attachments.append(photo_att)
     if poll_att:
         attachments.append(poll_att)
-    # Убрали link из attachments, так как он теперь в тексте
-    
+        
     att_str = ",".join(attachments)
 
     def _try_post(use_token: str, attach: str) -> tuple:
@@ -1176,6 +1224,78 @@ def update_health(post_title: str = None, post_source: str = None):
     except Exception as e:
         print(f"[warn] health.json не обновлён: {e}")
 
+def generate_weekly_digest(db: SeenDB, token: str, group_id: str, user_token: str, dry_run: bool):
+    tz = ZoneInfo(SCHEDULE_TZ)
+    now = datetime.now(tz)
+    if now.weekday() != 6: # Sunday
+        return
+    
+    digest_key = f"__sched:digest:{now:%Y-%m-%d}"
+    if digest_key in db:
+        return
+    
+    posts = db.get_recent_posts(100)
+    week_ago = now - timedelta(days=7)
+    
+    recent = []
+    for p in posts:
+        try:
+            dt = datetime.fromisoformat(p[4])
+            if dt >= week_ago:
+                recent.append(p)
+        except:
+            pass
+            
+    if not recent:
+        print("[info] Дайджест: нет постов за неделю.")
+        db.add(digest_key)
+        return
+
+    top_deals = []
+    for p in recent:
+        text = p[1]
+        m = re.search(r'СКИДКА.*?🎮 <b>(.*?)</b>.*?\(−(\d+)%\)', text, re.DOTALL | re.IGNORECASE)
+        if m:
+            top_deals.append((m.group(1), int(m.group(2))))
+            
+    top_deals.sort(key=lambda x: x[1], reverse=True)
+    top_deals = top_deals[:3]
+    
+    parts = [
+        "📊 <b>ДАЙДЖЕСТ НЕДЕЛИ</b>", "",
+        f"За эту неделю мы опубликовали {len(recent)} постов с раздачами и скидками!", ""
+    ]
+    
+    if top_deals:
+        parts.append("🔥 <b>Топ скидок недели:</b>")
+        for i, (title, pct) in enumerate(top_deals, 1):
+            parts.append(f"{i}. {title} (−{pct}%)")
+        parts.append("")
+        
+    parts.append("Спасибо, что вы с нами! ❤️")
+    parts.append("#дайджест #итоги")
+    
+    text = "\n".join(parts)
+    
+    if dry_run:
+        print("=" * 60)
+        print("[DIGEST]")
+        print(text)
+        db.add(digest_key)
+        return
+
+    try:
+        pid, _ = publish(token, group_id, text, "", "", "", None, user_token)
+        try:
+            import notify_tg
+            notify_tg.send_post(text)
+        except Exception:
+            pass
+        
+        db.add(digest_key)
+        print(f"[ok] Дайджест недели опубликован (#{pid})")
+    except Exception as e:
+        print(f"[err] Не удалось опубликовать дайджест: {e}")
 
 # ============================ main ============================
 
@@ -1202,6 +1322,10 @@ def main():
     for d in fetch_steam_deals(STEAM_REGIONS, STEAM_MIN_DISCOUNT,
                                STEAM_MAX_PER_RUN, seen=seen, cache=ratings_cache):
         queue.append(("Скидки Steam", "deal", d))
+        
+    # --- Скидки Steam (DLC и Издания) ---
+    for d in fetch_steam_extra_deals(seen):
+        queue.append(("Скидки Steam (DLC)", "deal", d))
         
     if not dry_run:
         save_ratings_cache(ratings_cache)
@@ -1285,11 +1409,12 @@ def main():
         print("[ok] новых раздач и скидок нет")
         if not dry_run:
             generate_rss(seen)
+            generate_weekly_digest(seen, token, group_id, user_token, dry_run)
         return
 
     queue.sort(key=lambda x: {"mystery": 0, "deal": 1, "giveaway": 2}[x[1]])
 
-    for rubric, kind, obj in queue[:MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN]:
+    for rubric, kind, obj in queue[:MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN + STEAM_MAX_EXTRA_PER_RUN]:
         if kind == "deal":
             text = build_deal_post(rubric, obj)
             key = obj["key"]
@@ -1388,7 +1513,6 @@ def main():
         photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
         
         try:
-            # Передаем user_token в publish
             pid, in_schedule = publish(token, group_id, text, link, photo_att, poll_att,
                                        publish_date=pub_slot, user_token=user_token)
             seen.add(key)
@@ -1414,8 +1538,17 @@ def main():
                 import inspect as _inspect
                 import notify_tg
                 
-                # Текст уже содержит ссылки, просто передаем его
-                tg_kwargs = {"image_bytes": img_bytes if img_bytes else None, "image_url": img_url}
+                # Генерируем ссылку на трейлер
+                yt_query = urllib.parse.quote_plus(f"{obj['title']} трейлер")
+                yt_link = f"https://www.youtube.com/results?search_query={yt_query}"
+                markup = {
+                    "inline_keyboard": [
+                        [{"text": "▶️ Смотреть трейлер", "url": yt_link}]
+                    ]
+                }
+                markup_str = json.dumps(markup)
+                
+                tg_kwargs = {"image_bytes": img_bytes if img_bytes else None, "image_url": img_url, "reply_markup": markup_str}
                 try:
                     sig = _inspect.signature(notify_tg.send_post)
                     if "when" in sig.parameters:
@@ -1425,6 +1558,14 @@ def main():
                 except Exception:
                     pass
                 notify_tg.send_post(text, **tg_kwargs)
+                
+                # Отправляем опрос в ТГ для скидок
+                if kind == "deal":
+                    try:
+                        notify_tg.send_poll("Берём эту игру?", ["Да", "Нет", "Уже есть"])
+                    except Exception as _poll_e:
+                        print(f"[tg] сбой отправки опроса: {_poll_e}")
+                        
             except Exception as _tg_e:
                 print(f"[tg] сбой отправки в Telegram (не критично): {_tg_e}")
                 
@@ -1441,6 +1582,7 @@ def main():
 
     if not dry_run:
         generate_rss(seen)
+        generate_weekly_digest(seen, token, group_id, user_token, dry_run)
 
 if __name__ == "__main__":
     try:
