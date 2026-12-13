@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.15.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.15.3 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.15.2: 
-1. Раздачи группируются по платформам (Epic: пачкой, Steam: по одной).
-2. Тексты постов вынесены в шаблоны (TEMPLATE_...). Их можно менять.
+Начиная с v5.15.3: 
+1. Добавлено сокращение ссылок (через ВК API utils.getShortLink или is.gd).
+2. Раздачи группируются по платформам (Epic: пачкой, Steam: по одной).
+3. Тексты постов вынесены в шаблоны (TEMPLATE_...). Их можно менять.
 """
 
 import os
@@ -321,6 +322,36 @@ def check_url_alive(url: str) -> bool:
         return True
     except Exception:
         return True
+
+# v5.15.3: Функция сокращения ссылок
+def shorten_url(url: str, token: str) -> str:
+    """Сокращает ссылку через ВК API (vk.cc) или is.gd."""
+    if not url or not url.startswith("http"):
+        return url
+        
+    # 1. Пробуем официальный ВК API
+    try:
+        resp = vk_api("utils.getShortLink", token, url=url)
+        if "short_url" in resp:
+            print(f"[ok] ссылка сокращена через ВК: {resp['short_url']}")
+            return resp["short_url"]
+    except Exception as e:
+        print(f"[warn] ВК не сократил ссылку: {e}")
+
+    # 2. Пробуем is.gd (бесплатно, без токенов)
+    try:
+        req = urllib.request.Request(f"https://is.gd/create.php?format=simple&url={urllib.parse.quote(url)}",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            short = r.read().decode("utf-8").strip()
+            if short.startswith("http"):
+                print(f"[ok] ссылка сокращена через is.gd: {short}")
+                return short
+    except Exception as e:
+        print(f"[warn] is.gd не сократил ссылку: {e}")
+
+    return url
+
 
 # ============================ Отложка ============================
 
@@ -1487,28 +1518,36 @@ def main():
             else:
                 print("[info] публикация сразу")
 
-        # Для групп проверяем ссылку первой игры
+        # Сокращение ссылок (v5.15.3)
         if kind == "giveaway_group" and link:
-            if not check_url_alive(link):
-                print(f"[skip] {items[0].get('title', '')[:40]} — битая ссылка, пропускаю пост")
-                continue
-            if not any(d in link for d in STORE_DOMAINS):
-                # Пытаемся развернуть ссылки для всех игр в группе
-                for it in items:
-                    l = it.get('link', '')
-                    if l and not any(d in l for d in STORE_DOMAINS):
-                        resolved = resolve_redirect(l)
-                        if any(d in resolved for d in STORE_DOMAINS):
-                            it['link'] = resolved
-                        else:
-                            extracted = find_store_links(l)
-                            if extracted: it['link'] = extracted[0]
-                # Перестраиваем текст после обновления ссылок
-                text = build_giveaway_post(rubric, items)
-                link = items[0].get('link', '')
+            for it in items:
+                l = it.get('link', '')
+                if l and not any(d in l for d in STORE_DOMAINS):
+                    resolved = resolve_redirect(l)
+                    if any(d in resolved for d in STORE_DOMAINS):
+                        it['link'] = resolved
+                    else:
+                        extracted = find_store_links(l)
+                        if extracted: it['link'] = extracted[0]
+                it['link'] = shorten_url(it.get('link', ''), token)
+            text = build_giveaway_post(rubric, items)
+            link = items[0].get('link', '')
         elif kind == "mystery" and link:
             if not check_url_alive(link):
                 print(f"[skip] {obj.get('title', '')[:40]} — битая ссылка, пропускаю пост")
+                continue
+            link = shorten_url(link, token)
+            obj['link'] = link
+            text = build_mystery_post(rubric, obj)
+        else:
+            link = shorten_url(link, token)
+            obj['link'] = link
+            text = build_deal_post(rubric, obj)
+
+        # Проверка ссылки для групп (только для первой)
+        if kind == "giveaway_group" and link:
+            if not check_url_alive(link):
+                print(f"[skip] {items[0].get('title', '')[:40]} — битая ссылка, пропускаю пост")
                 continue
 
         img_url = obj.get("image_url", "") if kind != "giveaway_group" else items[0].get("image_url", "")
