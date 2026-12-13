@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.15.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.15.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.15.0: 
-1. Добавлена кнопка "Смотреть трейлер" в Telegram (поиск на YouTube).
-2. Добавлены опросы в Telegram для скидок Steam.
+Начиная с v5.15.2: 
+1. Раздачи группируются по платформам (Epic: пачкой, Steam: по одной).
+2. Тексты постов вынесены в шаблоны (TEMPLATE_...). Их можно менять.
 """
 
 import os
@@ -30,6 +30,61 @@ from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 
 # ============================ НАСТРОЙКИ ============================
+
+# --- ШАБЛОНЫ ПОСТОВ (можете менять текст и эмодзи) ---
+
+# Шаблон для скидок Steam
+TEMPLATE_DEAL = """🔥 СКИДКА | {rubric}
+
+🎮 <b>{title}</b>
+
+{lowest_badge}💰 <b>Цены:</b>
+{prices}
+
+⭐ <b>Отзывы:</b> {rating}
+
+🔗 <b>Ссылка:</b> {link}
+
+{cta}
+
+#скидка #игры"""
+
+# Шаблон для ОДНОЙ раздачи (например, Steam или GOG)
+TEMPLATE_GIVEAWAY_SINGLE = """Новая раздача в {rubric}
+
+<b>{title}</b> — {summary}
+{link}
+
+{cta}
+
+#раздача #халява"""
+
+# Шаблон для ПАЧКИ раздач (например, 2 игры в Epic)
+TEMPLATE_GIVEAWAY_MULTI = """{count} Новые раздачи в {rubric}
+
+{items}
+
+{cta}
+
+#раздача #халява"""
+
+# Шаблон для одной игры внутри пачки (используется в MULTI)
+TEMPLATE_GIVEAWAY_ITEM = """<b>{title}</b>
+{summary}
+{link}"""
+
+# Шаблон для тайных раздач Epic (Mystery Game)
+TEMPLATE_MYSTERY = """{emoji} ТАЙНАЯ РАЗДАЧА | {rubric}
+
+▸ Mystery Game
+
+{mystery_body}
+
+{link}
+
+#тайнаяраздача #халява"""
+
+# --- Остальные настройки ---
 
 VK_API_VERSION = "5.199"
 UA = "Mozilla/5.0 (VK Giveaways Bot)"
@@ -88,7 +143,6 @@ MYSTERY_BODY = (
     "самого старта раздачи. Как только игра раскроется — расскажем "
     "сразу: подписывайтесь, чтобы не пропустить."
 )
-MYSTERY_TAGS = "#тайнаяраздача #халява"
 
 POST_HOUR = 19
 POST_MINUTE = 0
@@ -1072,81 +1126,56 @@ def is_epic_mystery(item: dict) -> bool:
 
 def build_mystery_post(rubric: str, item: dict) -> str:
     e = EMOJI.get(rubric, "\U0001F381")
-    parts = [f"{e} ТАЙНАЯ РАЗДАЧА | {rubric}", "",
-             "\u25B8 Mystery Game", "",
-             MYSTERY_BODY, "",
-             (item.get("link") or EPIC_FREE_GAMES_URL), "",
-             MYSTERY_TAGS]
-    return "\n".join(parts)
+    return TEMPLATE_MYSTERY.format(
+        emoji=e, rubric=rubric, mystery_body=MYSTERY_BODY,
+        link=(item.get("link") or EPIC_FREE_GAMES_URL)
+    )
 
-def build_post(rubric: str, item: dict) -> str:
-    e = EMOJI.get(rubric, "\U0001F381")
-    weekend = is_free_weekend(item)
-    if weekend:
-        header = f"{e} БЕСПЛАТНЫЕ ВЫХОДНЫЕ | {rubric}"
-        cta = CTA_WEEKEND_TEXT
-        tags = "#бесплатныевыходные #халява"
-    else:
-        header = f"{e} РАЗДАЧА | {rubric}"
-        cta = random.choice(CTA_TEXTS)
-        tags = "#раздача #халява"
-        
-    parts = [header, "", f"🎮 <b>{clean_title(item['title'])}</b>", ""]
-    if rubric == "PS Plus":
-        parts += ["Игры месяца доступны подписчикам PS Plus "
-                  "(Essential, Extra и Premium).", ""]
-    if item["summary"]:
-        parts += [item["summary"][:300], ""]
-    deadline = extract_deadline(
-        f"{item.get('title', '')} {item.get('summary', '')}")
-    if deadline:
-        parts += [deadline, ""]
-        
-    all_links = item.get("all_links", [])
-    if len(all_links) > 1:
-        parts.append("🎮 <b>Ссылки на игры из раздачи:</b>")
-        for i, l in enumerate(all_links, 1):
-            parts.append(f"{i}. {l}")
-    else:
-        link_to_add = all_links[0] if all_links else item.get("link", "")
-        if link_to_add:
-            parts.append(f"🔗 <b>Ссылка:</b> {link_to_add}")
-
-    parts.append("")
-    if cta:
-        parts += [cta, ""]
-    parts.append(tags)
-    return "\n".join(parts)
-
-def build_deal_post(rubric: str, deal: dict) -> str:
-    e = EMOJI.get(rubric, "\U0001F525")
+def build_giveaway_post(rubric: str, items: list) -> str:
+    count = len(items)
     cta = random.choice(CTA_TEXTS)
     
-    parts = [f'{e} СКИДКА | {rubric}', "", f"🎮 <b>{deal['title']}</b>", ""]
-    
-    if deal.get("is_lowest"):
-        parts.append("🔥 <b>ИСТОРИЧЕСКИЙ МИНИМУМ!</b> 🔥\n")
-    
-    parts.append("💰 <b>Цены:</b>")
-    for label, price_str in deal["discount"].items():
-        parts.append(f"  • {label}: {price_str}")
+    if count == 1:
+        it = items[0]
+        title = clean_title(it['title'])
+        summary = it['summary']
+        link = it.get('link', '')
+        return TEMPLATE_GIVEAWAY_SINGLE.format(
+            rubric=rubric, title=title, summary=summary, link=link, cta=cta
+        )
+    else:
+        item_blocks = []
+        for it in items:
+            title = clean_title(it['title'])
+            summary = it['summary']
+            link = it.get('link', '')
+            block = TEMPLATE_GIVEAWAY_ITEM.format(title=title, summary=summary, link=link)
+            item_blocks.append(block)
         
+        items_text = "\n\n".join(item_blocks)
+        return TEMPLATE_GIVEAWAY_MULTI.format(
+            count=count, rubric=rubric, items=items_text, cta=cta
+        )
+
+def build_deal_post(rubric: str, deal: dict) -> str:
+    cta = random.choice(CTA_TEXTS)
+    lowest_badge = "🔥 <b>ИСТОРИЧЕСКИЙ МИНИМУМ!</b> 🔥\n" if deal.get("is_lowest") else ""
+    
+    prices = "\n".join([f"  • {label}: {price_str}" for label, price_str in deal["discount"].items()])
+    
+    rating_str = "неизвестно"
     rating = deal.get("rating")
     if rating:
         desc, pct, _n = rating
         if desc and pct is not None:
-            parts.append(f"\n⭐ <b>Отзывы:</b> {desc} ({pct}%)")
+            rating_str = f"{desc} ({pct}%)"
         elif desc:
-            parts.append(f"\n⭐ <b>Отзывы:</b> {desc}")
+            rating_str = desc
             
-    parts += [""]
-    parts.append(f"🔗 <b>Ссылка:</b> {deal['link']}")
-    parts.append("")
-    
-    if cta:
-        parts += [cta, ""]
-    parts += ["#скидка #игры"]
-    return "\n".join(parts)
+    return TEMPLATE_DEAL.format(
+        rubric=rubric, title=deal['title'], lowest_badge=lowest_badge,
+        prices=prices, rating=rating_str, link=deal['link'], cta=cta
+    )
 
 def vk_post(token: str, group_id: str, message: str, attachments: str = "",
             publish_date: datetime = None):
@@ -1400,10 +1429,24 @@ def main():
             queue.append(("Epic Games Store", "mystery", dict(it, _mkey=mkey)))
             print("[info] обнаружена тайная раздача Epic — тизер в приоритете")
 
+    # Группируем обычные раздачи по платформам
     normal_giveaways = [(r, it) for r, it in giveaways
                         if not (r == "Epic Games Store" and is_epic_mystery(it))]
-    for rubric, it in normal_giveaways[:MAX_POSTS_PER_RUN]:
-        queue.append((rubric, "giveaway", it))
+    
+    grouped = {}
+    for r, it in normal_giveaways:
+        grouped.setdefault(r, []).append(it)
+        
+    # Выбираем одну группу (по приоритету), чтобы не спамить
+    preferred_order = ["Epic Games Store", "Steam", "GOG", "Humble", "Amazon Prime Gaming", "itch.io", "GamerPower", "Халява (RU)", "PS Plus"]
+    
+    for p in preferred_order:
+        if p in grouped:
+            items_to_post = grouped[p]
+            # Берем не больше 5 игр из одной платформы за раз, чтобы пост не был слишком длинным
+            items_to_post = items_to_post[:5]
+            queue.append((p, "giveaway_group", items_to_post))
+            break
 
     if not queue:
         print("[ok] новых раздач и скидок нет")
@@ -1412,20 +1455,23 @@ def main():
             generate_weekly_digest(seen, token, group_id, user_token, dry_run)
         return
 
-    queue.sort(key=lambda x: {"mystery": 0, "deal": 1, "giveaway": 2}[x[1]])
+    queue.sort(key=lambda x: {"mystery": 0, "deal": 1, "giveaway_group": 2}[x[1]])
 
     for rubric, kind, obj in queue[:MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN + STEAM_MAX_EXTRA_PER_RUN]:
         if kind == "deal":
             text = build_deal_post(rubric, obj)
             key = obj["key"]
+            link = obj['link']
         elif kind == "mystery":
             text = build_mystery_post(rubric, obj)
             key = obj["_mkey"]
-        else:
-            key = item_key(obj)
-        link = obj.get("link", "")
-        if kind == "mystery" and not link:
-            link = EPIC_FREE_GAMES_URL
+            link = obj.get("link", EPIC_FREE_GAMES_URL)
+        else: # giveaway_group
+            items = obj
+            text = build_giveaway_post(rubric, items)
+            # Ключ для дедупликации - берем ключ первой игры (или хэш всех)
+            key = f"group:{item_key(items[0])}"
+            link = items[0].get('link', '')
 
         pub_slot = get_publish_slot(rubric)
         sched_key = f"__sched:{pub_slot:%Y-%m-%d}" if pub_slot is not None else ""
@@ -1441,32 +1487,31 @@ def main():
             else:
                 print("[info] публикация сразу")
 
-        if kind in ("giveaway", "mystery") and link:
+        # Для групп проверяем ссылку первой игры
+        if kind == "giveaway_group" and link:
+            if not check_url_alive(link):
+                print(f"[skip] {items[0].get('title', '')[:40]} — битая ссылка, пропускаю пост")
+                continue
+            if not any(d in link for d in STORE_DOMAINS):
+                # Пытаемся развернуть ссылки для всех игр в группе
+                for it in items:
+                    l = it.get('link', '')
+                    if l and not any(d in l for d in STORE_DOMAINS):
+                        resolved = resolve_redirect(l)
+                        if any(d in resolved for d in STORE_DOMAINS):
+                            it['link'] = resolved
+                        else:
+                            extracted = find_store_links(l)
+                            if extracted: it['link'] = extracted[0]
+                # Перестраиваем текст после обновления ссылок
+                text = build_giveaway_post(rubric, items)
+                link = items[0].get('link', '')
+        elif kind == "mystery" and link:
             if not check_url_alive(link):
                 print(f"[skip] {obj.get('title', '')[:40]} — битая ссылка, пропускаю пост")
                 continue
 
-        if kind == "giveaway" and link:
-            resolved_link = resolve_redirect(link)
-            if any(d in resolved_link for d in STORE_DOMAINS):
-                print(f"[ok] развернута ссылка: {resolved_link[:90]}")
-                link = resolved_link
-                obj = dict(obj, link=link, all_links=[link])
-            else:
-                extracted_links = find_store_links(link)
-                if extracted_links:
-                    print(f"[ok] найдено ссылок на игры: {len(extracted_links)}")
-                    link = extracted_links[0]
-                    obj = dict(obj, link=link, all_links=extracted_links)
-                else:
-                    obj = dict(obj, all_links=[link])
-        else:
-            obj = dict(obj, all_links=[link])
-
-        if kind == "giveaway":
-            text = build_post(rubric, obj)
-
-        img_url = obj.get("image_url", "")
+        img_url = obj.get("image_url", "") if kind != "giveaway_group" else items[0].get("image_url", "")
         if not img_url and link:
             img_url = fetch_page_image(link)
             
@@ -1481,9 +1526,10 @@ def main():
                     discount_text = ""
                     if kind == "deal":
                         discount_text = f"-{obj['pct']}%"
-                    elif kind in ("giveaway", "mystery"):
+                    elif kind in ("giveaway_group", "mystery"):
                         discount_text = "FREE"
-                    img_bytes = brand_image(img_bytes, obj.get("title", ""), discount_text)
+                    title_for_img = items[0]['title'] if kind == "giveaway_group" else obj.get("title", "")
+                    img_bytes = brand_image(img_bytes, title_for_img, discount_text)
                 else:
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
@@ -1515,13 +1561,19 @@ def main():
         try:
             pid, in_schedule = publish(token, group_id, text, link, photo_att, poll_att,
                                        publish_date=pub_slot, user_token=user_token)
+            
+            # Добавляем в seen все ключи из группы
+            if kind == "giveaway_group":
+                for it in items:
+                    seen.add(item_key(it))
             seen.add(key)
+            
             if pub_slot is not None and sched_key:
                 seen.add(sched_key) 
-            update_health(post_title=obj.get("title", ""), post_source=rubric)
+            update_health(post_title=title_for_img, post_source=rubric)
             
             seen.log_post(
-                title=obj.get("title", ""),
+                title=title_for_img,
                 text=text,
                 link=link,
                 image_url=img_url
@@ -1531,15 +1583,14 @@ def main():
                 when = f" (выйдет {pub_slot.strftime('%d.%m %H:%M')} МСК)"
             else:
                 when = " (запасной веткой, сразу)"
-            print(f"[ok] пост #{pid} отправлен{when}: {obj.get('title', '')[:60]}")
+            print(f"[ok] пост #{pid} отправлен{when}: {title_for_img[:60]}")
             
             # --- Отправка в Telegram ---
             try:
                 import inspect as _inspect
                 import notify_tg
                 
-                # Генерируем ссылку на трейлер
-                yt_query = urllib.parse.quote_plus(f"{obj['title']} трейлер")
+                yt_query = urllib.parse.quote_plus(f"{title_for_img} трейлер")
                 yt_link = f"https://www.youtube.com/results?search_query={yt_query}"
                 markup = {
                     "inline_keyboard": [
@@ -1559,7 +1610,6 @@ def main():
                     pass
                 notify_tg.send_post(text, **tg_kwargs)
                 
-                # Отправляем опрос в ТГ для скидок
                 if kind == "deal":
                     try:
                         notify_tg.send_poll("Берём эту игру?", ["Да", "Нет", "Уже есть"])
@@ -1574,7 +1624,7 @@ def main():
             print("[info] запись НЕ добавлена в БД — бот попробует снова на следующем прогоне")
             try:
                 import notify_tg
-                notify_tg.send_alert(f"❌ Ошибка публикации поста\n\n{obj.get('title', '')}\n\n{e}")
+                notify_tg.send_alert(f"❌ Ошибка публикации поста\n\n{title_for_img}\n\n{e}")
             except Exception:
                 pass
         if POST_DELAY_SECONDS:
