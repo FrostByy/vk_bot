@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.16.1 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.16.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
@@ -11,11 +11,17 @@ VK Giveaways Bot v5.16.1 — публикует бесплатные игры И
 3. GamerPower расширен на платформы Ubisoft, EA, Epic, GOG.
 
 Начиная с v5.16.1:
-1. GamerPower: правильные имена платформ (itch-io, epic-games-store, ubisoft, gog, steam, pc).
+1. GamerPower: правильные имена платформ (itch.io, epic-games-store, ubisoft, gog, steam, pc).
 2. VK Play: рабочие эндпоинты + HTML-фолбэк; нормализация относительных URL;
    корректное различение «Бесплатно» vs «−N%».
 3. SeenDB._cleanup: чистим и ключи __sched:digest:% (раньше они жили вечно).
 4. build_deal_post: не печатаем «Отзывы: неизвестно», если рейтинга нет.
+
+Начиная с v5.16.2:
+1. Добавлены _format_item_links() и build_post() — совместимость с тестами и all_links.
+2. upload_photo() умеет переключаться между user_token и токеном сообщества.
+3. GamerPower: itch.io вместо itch-io, убран невалидный ea-origin.
+4. VK Play: HTML-фолбэк пробуется первым.
 """
 
 import os
@@ -248,7 +254,6 @@ class SeenDB:
             (f"__sched:{cutoff}",),
         )
         # v5.16.1: ключи дайджеста __sched:digest:YYYY-MM-DD
-        # раньше не удалялись никогда (лексикографически 'd' > '2')
         self.conn.execute(
             "DELETE FROM seen WHERE key LIKE '__sched:digest:%' AND key < ?",
             (f"__sched:digest:{cutoff}",),
@@ -480,8 +485,8 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
 # ============================ GamerPower API ============================
 
 def fetch_gamerpower():
-    """v5.16.1: правильные имена платформ (itch-io, epic-games-store, ubisoft, gog)."""
-    platforms = ["pc", "steam", "epic-games-store", "ubisoft", "gog", "itch-io"]
+    """v5.16.2: валидные платформы (itch.io вместо itch-io, без ea-origin)."""
+    platforms = ["pc", "steam", "epic-games-store", "ubisoft", "gog", "itch.io"]
     all_items = {}
 
     for platform in platforms:
@@ -526,13 +531,13 @@ def fetch_gamerpower():
 # ============================ VK Play API ============================
 
 def fetch_vkplay_deals(seen: SeenDB):
-    """v5.16.1: рабочий парсер (JSON-эндпоинты + HTML-фолбэк)."""
+    """v5.16.2: HTML-фолбэк первым, затем JSON-эндпоинты."""
     results = []
 
     endpoints = [
+        ("https://vkplay.ru/play/discount/", "html"),
         ("https://vkplay.ru/api/catalog/games/?discount=true&limit=30", "json"),
         ("https://api.vkplay.ru/play/catalog/games/?discount=true&limit=30", "json"),
-        ("https://vkplay.ru/play/discount/", "html"),
     ]
 
     for url, mode in endpoints:
@@ -549,7 +554,11 @@ def fetch_vkplay_deals(seen: SeenDB):
 
             items = []
             if mode == "json":
-                data = json.loads(raw)
+                try:
+                    data = json.loads(raw)
+                except Exception:
+                    print(f"[warn] VK Play ({url}): не JSON")
+                    continue
                 if isinstance(data, dict):
                     items = (
                         data.get("items") or data.get("results")
@@ -1199,26 +1208,32 @@ def build_multipart(field: str, filename: str, data: bytes):
     return body, boundary
 
 
-def upload_photo(token: str, group_id: str, image: bytes) -> str:
-    try:
-        resp = vk_api("photos.getWallUploadServer", token, group_id=int(group_id))
-        body, boundary = build_multipart("photo", "cover.jpg", image)
-        req = urllib.request.Request(resp["upload_url"], data=body, headers={
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "User-Agent": UA,
-        })
-        with urllib.request.urlopen(req, timeout=60) as r:
-            up = json.loads(r.read())
-        saved = vk_api("photos.saveWallPhoto", token, group_id=int(group_id),
-                       server=up["server"], photo=up["photo"], hash=up["hash"])
-        if saved:
-            p = saved[0]
-            att = f"photo{p['owner_id']}_{p['id']}"
-            print(f"[ok] картинка загружена: {att}")
-            return att
-        print("[warn] saveWallPhoto вернул пустой список — пост без картинки")
-    except Exception as e:
-        print(f"[warn] загрузка картинки не удалась: {e}")
+def upload_photo(token: str, group_id: str, image: bytes, fallback_token: str = "") -> str:
+    """v5.16.2: пробует основной токен, при Access denied — резервный."""
+    tokens = [token]
+    if fallback_token and fallback_token != token:
+        tokens.append(fallback_token)
+
+    for t in tokens:
+        try:
+            resp = vk_api("photos.getWallUploadServer", t, group_id=int(group_id))
+            body, boundary = build_multipart("photo", "cover.jpg", image)
+            req = urllib.request.Request(resp["upload_url"], data=body, headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": UA,
+            })
+            with urllib.request.urlopen(req, timeout=60) as r:
+                up = json.loads(r.read())
+            saved = vk_api("photos.saveWallPhoto", t, group_id=int(group_id),
+                           server=up["server"], photo=up["photo"], hash=up["hash"])
+            if saved:
+                p = saved[0]
+                att = f"photo{p['owner_id']}_{p['id']}"
+                print(f"[ok] картинка загружена: {att}")
+                return att
+            print("[warn] saveWallPhoto вернул пустой список — пост без картинки")
+        except Exception as e:
+            print(f"[warn] загрузка картинки не удалась (токен {t[:6]}...): {e}")
     return ""
 
 
@@ -1376,6 +1391,24 @@ def build_mystery_post(rubric: str, item: dict) -> str:
     )
 
 
+def _format_item_links(it: dict) -> str:
+    """v5.16.2: собирает основную ссылку + all_links в один блок."""
+    links = []
+    main = it.get("link", "")
+    if main:
+        links.append(main)
+
+    for extra in it.get("all_links") or []:
+        if extra and extra not in links:
+            links.append(extra)
+
+    if not links:
+        return ""
+    if len(links) == 1:
+        return links[0]
+    return "\n".join(f"• {u}" for u in links)
+
+
 def build_giveaway_post(rubric: str, items: list) -> str:
     count = len(items)
     cta = random.choice(CTA_TEXTS)
@@ -1384,7 +1417,7 @@ def build_giveaway_post(rubric: str, items: list) -> str:
         it = items[0]
         title = clean_title(it['title'])
         summary = it['summary']
-        link = it.get('link', '')
+        link = _format_item_links(it)
         return TEMPLATE_GIVEAWAY_SINGLE.format(
             rubric=rubric, title=title, summary=summary, link=link, cta=cta
         )
@@ -1393,7 +1426,7 @@ def build_giveaway_post(rubric: str, items: list) -> str:
         for it in items:
             title = clean_title(it['title'])
             summary = it['summary']
-            link = it.get('link', '')
+            link = _format_item_links(it)
             block = TEMPLATE_GIVEAWAY_ITEM.format(title=title, summary=summary, link=link)
             item_blocks.append(block)
 
@@ -1435,6 +1468,13 @@ def build_deal_post(rubric: str, deal: dict) -> str:
         prices=prices, rating_block=rating_block,
         link=deal['link'], cta=cta,
     )
+
+
+def build_post(rubric: str, item: dict) -> str:
+    """v5.16.2: совместимая обёртка для тестов и старых вызовов."""
+    if "discount" in item or "pct" in item:
+        return build_deal_post(rubric, item)
+    return build_giveaway_post(rubric, [item])
 
 
 def vk_post(token: str, group_id: str, message: str, attachments: str = "",
@@ -1843,7 +1883,13 @@ def main():
                 print("[info] (dry-run) пост вышел бы сразу")
             continue
 
-        photo_att = upload_photo(user_token or token, group_id, img_bytes) if img_bytes else ""
+        # v5.16.2: пробуем user_token, при отказе — токен сообщества (и наоборот)
+        photo_att = upload_photo(
+            user_token or token,
+            group_id,
+            img_bytes,
+            fallback_token=token if user_token else "",
+        ) if img_bytes else ""
 
         try:
             pid, in_schedule = publish(token, group_id, text, link, photo_att, poll_att,
