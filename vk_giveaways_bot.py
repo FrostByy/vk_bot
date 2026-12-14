@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.16.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.16.3 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
@@ -22,6 +22,10 @@ VK Giveaways Bot v5.16.2 — публикует бесплатные игры И
 2. upload_photo() умеет переключаться между user_token и токеном сообщества.
 3. GamerPower: itch.io вместо itch-io, убран невалидный ea-origin.
 4. VK Play: HTML-фолбэк пробуется первым.
+
+Начиная с v5.16.3:
+1. _format_item_links(): all_links выводятся нумерованным списком «1. url», «2. url»
+   (фикс test_build_post_links_list).
 """
 
 import os
@@ -248,12 +252,10 @@ class SeenDB:
 
     def _cleanup(self):
         cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
-        # v5.16.1: обычные __sched-ключи (по дате отложки)
         self.conn.execute(
             "DELETE FROM seen WHERE key LIKE '__sched:%' AND key < ?",
             (f"__sched:{cutoff}",),
         )
-        # v5.16.1: ключи дайджеста __sched:digest:YYYY-MM-DD
         self.conn.execute(
             "DELETE FROM seen WHERE key LIKE '__sched:digest:%' AND key < ?",
             (f"__sched:digest:{cutoff}",),
@@ -1392,21 +1394,19 @@ def build_mystery_post(rubric: str, item: dict) -> str:
 
 
 def _format_item_links(it: dict) -> str:
-    """v5.16.2: собирает основную ссылку + all_links в один блок."""
-    links = []
-    main = it.get("link", "")
+    """v5.16.3: основная ссылка отдельно, all_links — нумерованным списком 1..N."""
+    main = (it.get("link") or "").strip()
+    all_links = [u.strip() for u in (it.get("all_links") or []) if u and u.strip()]
+
+    parts = []
     if main:
-        links.append(main)
+        parts.append(main)
 
-    for extra in it.get("all_links") or []:
-        if extra and extra not in links:
-            links.append(extra)
+    if all_links:
+        numbered = [f"{i}. {u}" for i, u in enumerate(all_links, 1)]
+        parts.append("\n".join(numbered))
 
-    if not links:
-        return ""
-    if len(links) == 1:
-        return links[0]
-    return "\n".join(f"• {u}" for u in links)
+    return "\n\n".join(parts)
 
 
 def build_giveaway_post(rubric: str, items: list) -> str:
