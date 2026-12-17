@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.16.3 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.16.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
@@ -26,6 +26,11 @@ VK Giveaways Bot v5.16.3 — публикует бесплатные игры И
 Начиная с v5.16.3:
 1. _format_item_links(): all_links выводятся нумерованным списком «1. url», «2. url»
    (фикс test_build_post_links_list).
+
+Начиная с v5.16.4:
+1. Дедупликация giveaway_group: ключи в seen добавляются ДО сокращения ссылок.
+   Раньше в БД попадал vk.cc/is.gd-URL → на следующем прогоне оригинальный URL
+   снова считался новым и пост публиковался повторно.
 """
 
 import os
@@ -1788,6 +1793,13 @@ def main():
             link = items[0].get('link', '')
             title_for_img = items[0]['title']
 
+        # v5.16.4: ключи группы фиксируем ДО сокращения ссылок,
+        # иначе в seen попадёт vk.cc/is.gd-URL и на следующем прогоне
+        # оригинальный URL снова сочтётся новым → пост уйдёт повторно.
+        orig_item_keys = []
+        if kind == "giveaway_group":
+            orig_item_keys = [item_key(it) for it in items]
+
         pub_slot = get_publish_slot(rubric)
         sched_key = f"__sched:{pub_slot:%Y-%m-%d}" if pub_slot is not None else ""
 
@@ -1896,8 +1908,9 @@ def main():
                                        publish_date=pub_slot, user_token=user_token)
 
             if kind == "giveaway_group":
-                for it in items:
-                    seen.add(item_key(it))
+                # v5.16.4: сохраняем ОРИГИНАЛЬНЫЕ ключи, а не сокращённые
+                for k_ in orig_item_keys:
+                    seen.add(k_)
             seen.add(key)
 
             if pub_slot is not None and sched_key:
