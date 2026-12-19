@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.16.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.16.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
@@ -28,9 +28,17 @@ VK Giveaways Bot v5.16.4 — публикует бесплатные игры И
    (фикс test_build_post_links_list).
 
 Начиная с v5.16.4:
-1. Дедупликация giveaway_group: ключи в seen добавляются ДО сокращения ссылок.
-   Раньше в БД попадал vk.cc/is.gd-URL → на следующем прогоне оригинальный URL
-   снова считался новым и пост публиковался повторно.
+1. item_key() приоритетно использует item["key"] — стабильный ключ дедупликации.
+2. GamerPower: стабильный ключ по названию, чистка заголовков от Giveaway/(Epic Games).
+3. В main(): ключи группы сохраняются до мутации ссылок (shorten_url),
+   а группа проверяется по seen перед публикацией — дубли устранены.
+
+Начиная с v5.16.5:
+1. Русский язык в постах: перевод summary через Google Translate (gtx) + кэш
+   translate_cache.json, запасной MyMemory.
+2. Чистка английских служебных слов в заголовках (Giveaway, Steam Key и т.п.).
+3. Названия игр по умолчанию не переводятся; TRANSLATE_TITLES=1 включает перевод и названий.
+4. TEMPLATE_GIVEAWAY_MULTI: «🎁 Новые раздачи | {rubric} ({count})».
 """
 
 import os
@@ -78,7 +86,7 @@ TEMPLATE_GIVEAWAY_SINGLE = """Новая раздача в {rubric}
 
 #раздача #халява"""
 
-TEMPLATE_GIVEAWAY_MULTI = """{count} Новые раздачи в {rubric}
+TEMPLATE_GIVEAWAY_MULTI = """🎁 Новые раздачи | {rubric} ({count})
 
 {items}
 
@@ -132,6 +140,11 @@ HEALTH_FILE = "health.json"
 RATINGS_FILE = "ratings_cache.json"
 RSS_FILE = "feed.xml"
 RATING_TTL_DAYS = 7
+
+# v5.16.5: перевод на русский
+ENABLE_RU_TRANSLATION = os.environ.get("ENABLE_RU_TRANSLATION", "1") not in ("0", "false", "False")
+TRANSLATE_TITLES = os.environ.get("TRANSLATE_TITLES", "0") in ("1", "true", "True", "yes")
+TRANSLATE_CACHE_FILE = "translate_cache.json"
 
 ENABLE_POLLS = True
 
@@ -492,7 +505,7 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
 # ============================ GamerPower API ============================
 
 def fetch_gamerpower():
-    """v5.16.2: валидные платформы (itch.io вместо itch-io, без ea-origin)."""
+    """v5.16.4: валидные платформы + стабильные ключи + чистые заголовки."""
     platforms = ["pc", "steam", "epic-games-store", "ubisoft", "gog", "itch.io"]
     all_items = {}
 
@@ -508,9 +521,22 @@ def fetch_gamerpower():
                     continue
                 if it.get("status") != "Active" or it.get("type") != "Game":
                     continue
-                title = (it.get("title") or "").strip()
-                if not title or title in all_items:
+
+                raw_title = (it.get("title") or "").strip()
+                if not raw_title:
                     continue
+
+                stable_key = f"gamerpower:{raw_title.lower()}"
+                if stable_key in all_items:
+                    continue
+
+                title = re.sub(r"\s+Giveaway\s*$", "", raw_title, flags=re.I).strip()
+                title = re.sub(
+                    r"\s*\((?:Epic Games|Steam|GOG|Ubisoft|EA|itch\.io|PC)[^)]*\)\s*",
+                    " ", title, flags=re.I,
+                ).strip()
+                if not title:
+                    title = raw_title
 
                 pub = None
                 try:
@@ -520,7 +546,8 @@ def fetch_gamerpower():
                 except Exception:
                     pass
 
-                all_items[title] = {
+                all_items[stable_key] = {
+                    "key": stable_key,
                     "title": title,
                     "link": it.get("open_giveaway_url", ""),
                     "summary": (it.get("description") or "")[:300],
@@ -729,6 +756,120 @@ def save_ratings_cache(cache: dict):
         os.replace(tmp, RATINGS_FILE)
     except Exception as e:
         print(f"[warn] {RATINGS_FILE} не сохранён: {e}")
+
+
+# ============================ Перевод на русский (v5.16.5) ============================
+
+CYRILLIC_RE = re.compile(r'[а-яёА-ЯЁ]')
+LETTERS_RE = re.compile(r'[A-Za-zА-Яа-яЁё]')
+
+
+def load_translate_cache() -> dict:
+    if os.path.exists(TRANSLATE_CACHE_FILE):
+        try:
+            with open(TRANSLATE_CACHE_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_translate_cache(cache: dict):
+    try:
+        tmp = TRANSLATE_CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, TRANSLATE_CACHE_FILE)
+    except Exception as e:
+        print(f"[warn] {TRANSLATE_CACHE_FILE} не сохранён: {e}")
+
+
+def _is_mostly_russian(text: str) -> bool:
+    if not text:
+        return True
+    cyr = len(CYRILLIC_RE.findall(text))
+    letters = len(LETTERS_RE.findall(text))
+    if letters == 0:
+        return True
+    return (cyr / letters) >= 0.3
+
+
+def _translate_google(text: str) -> str:
+    try:
+        q = urllib.parse.quote(text)
+        url = ("https://translate.googleapis.com/translate_a/single"
+               f"?client=gtx&sl=auto&tl=ru&dt=t&q={q}")
+        raw = http_get(url, timeout=10, headers={"User-Agent": STEAM_UA}).decode("utf-8", "ignore")
+        data = json.loads(raw)
+        parts = []
+        for seg in (data[0] if data and isinstance(data[0], list) else []):
+            if isinstance(seg, list) and seg and isinstance(seg[0], str):
+                parts.append(seg[0])
+        return "".join(parts).strip()
+    except Exception:
+        return ""
+
+
+def _translate_mymemory(text: str) -> str:
+    try:
+        url = ("https://api.mymemory.translated.net/get?q="
+               f"{urllib.parse.quote(text[:450])}&langpair=en|ru")
+        raw = http_get(url, timeout=10, headers={"User-Agent": STEAM_UA}).decode("utf-8", "ignore")
+        data = json.loads(raw)
+        tr = ((data.get("responseData") or {}).get("translatedText") or "").strip()
+        if tr and not tr.startswith("MYMEMORY WARNING") and tr.lower() != text.lower():
+            return tr
+    except Exception:
+        pass
+    return ""
+
+
+def translate_to_ru(text: str, cache: dict) -> str:
+    if not ENABLE_RU_TRANSLATION or not text or _is_mostly_russian(text):
+        return text
+    text = text.strip()
+    if len(text) > 600:
+        text = text[:597].rsplit(" ", 1)[0] + "..."
+    key = f"ru:{text}"
+    if key in cache:
+        return cache[key]
+
+    translated = _translate_google(text)
+    if not translated:
+        translated = _translate_mymemory(text)
+    if translated:
+        cache[key] = translated
+        return translated
+    return text
+
+
+def _clean_english_title(title: str) -> str:
+    t = (title or "").strip()
+    t = re.sub(
+        r'\s*\((?:Epic Games|Steam|GOG|Ubisoft|EA|itch\.io|PC)[^)]*\)\s*',
+        ' ', t, flags=re.I,
+    )
+    t = re.sub(r'\s+Giveaway\s*$', '', t, flags=re.I)
+    t = re.sub(r'\bSteam Key\b', 'ключ Steam', t, flags=re.I)
+    t = re.sub(r'\bPlayStation Plus Monthly Games\b', 'Игры месяца PlayStation Plus', t, flags=re.I)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t or title
+
+
+def localize_item(it: dict, cache: dict) -> dict:
+    title = _clean_english_title(it.get("title", ""))
+    if TRANSLATE_TITLES:
+        title = translate_to_ru(title, cache)
+    summary = translate_to_ru(it.get("summary", ""), cache)
+    it["title"] = title
+    it["summary"] = summary
+    return it
+
+
+def localize_deal(deal: dict, cache: dict) -> dict:
+    if TRANSLATE_TITLES:
+        deal["title"] = translate_to_ru(_clean_english_title(deal.get("title", "")), cache)
+    return deal
 
 
 # ============================ Скидки Steam ============================
@@ -1536,7 +1677,7 @@ def publish(token: str, group_id: str, text: str, link: str = "",
 # ============================ Дедупликация ============================
 
 def item_key(item: dict) -> str:
-    return item.get("link") or item.get("title", "")
+    return item.get("key") or item.get("link") or item.get("title", "")
 
 
 def update_health(post_title: str = None, post_source: str = None):
@@ -1648,6 +1789,7 @@ def main():
 
     seen = SeenDB(":memory:" if dry_run else DB_FILE)
     ratings_cache = load_ratings_cache()
+    translate_cache = load_translate_cache()
 
     queue = list()  # (rubric, kind, obj)
 
@@ -1771,12 +1913,16 @@ def main():
         if not dry_run:
             generate_rss(seen)
             generate_weekly_digest(seen, token, group_id, user_token, dry_run)
+            save_translate_cache(translate_cache)
         return
 
     queue.sort(key=lambda x: {"mystery": 0, "deal": 1, "giveaway_group": 2}[x[1]])
 
     for rubric, kind, obj in queue[:MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN + STEAM_MAX_EXTRA_PER_RUN]:
+        original_keys = []
+
         if kind == "deal":
+            localize_deal(obj, translate_cache)
             text = build_deal_post(rubric, obj)
             key = obj["key"]
             link = obj['link']
@@ -1788,17 +1934,18 @@ def main():
             title_for_img = obj.get("title", "")
         else:  # giveaway_group
             items = obj
+            original_keys = [item_key(it) for it in items]
+            key = f"group:{original_keys[0]}" if original_keys else f"group:{rubric}"
+
+            if key in seen:
+                print(f"[skip] группа {rubric} уже публиковалась — пропускаю ({key[:80]})")
+                continue
+
+            for it in items:
+                localize_item(it, translate_cache)
             text = build_giveaway_post(rubric, items)
-            key = f"group:{item_key(items[0])}"
             link = items[0].get('link', '')
             title_for_img = items[0]['title']
-
-        # v5.16.4: ключи группы фиксируем ДО сокращения ссылок,
-        # иначе в seen попадёт vk.cc/is.gd-URL и на следующем прогоне
-        # оригинальный URL снова сочтётся новым → пост уйдёт повторно.
-        orig_item_keys = []
-        if kind == "giveaway_group":
-            orig_item_keys = [item_key(it) for it in items]
 
         pub_slot = get_publish_slot(rubric)
         sched_key = f"__sched:{pub_slot:%Y-%m-%d}" if pub_slot is not None else ""
@@ -1908,9 +2055,8 @@ def main():
                                        publish_date=pub_slot, user_token=user_token)
 
             if kind == "giveaway_group":
-                # v5.16.4: сохраняем ОРИГИНАЛЬНЫЕ ключи, а не сокращённые
-                for k_ in orig_item_keys:
-                    seen.add(k_)
+                for ok in original_keys:
+                    seen.add(ok)
             seen.add(key)
 
             if pub_slot is not None and sched_key:
@@ -1982,6 +2128,7 @@ def main():
     if not dry_run:
         generate_rss(seen)
         generate_weekly_digest(seen, token, group_id, user_token, dry_run)
+        save_translate_cache(translate_cache)
 
 
 if __name__ == "__main__":
