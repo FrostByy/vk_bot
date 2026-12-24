@@ -30,3 +30,7 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+vk_user_tokens.txt
+.env
+__pycache__/
+*.pyc

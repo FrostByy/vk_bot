@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.16.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.16.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
@@ -39,6 +39,18 @@ VK Giveaways Bot v5.16.5 — публикует бесплатные игры И
 2. Чистка английских служебных слов в заголовках (Giveaway, Steam Key и т.п.).
 3. Названия игр по умолчанию не переводятся; TRANSLATE_TITLES=1 включает перевод и названий.
 4. TEMPLATE_GIVEAWAY_MULTI: «🎁 Новые раздачи | {rubric} ({count})».
+
+Начиная с v5.16.6:
+1. upload_photo(): fallback на photos.getMessagesUploadServer + saveMessagesPhoto —
+   работает с ключом сообщества vk1.a.* (у которого есть право photos).
+2. Токены формата vk2.a.* (VK ID) автоматически отфильтровываются, так как
+   несовместимы с классическими методами VK API.
+
+Начиная с v5.16.7:
+1. clean_title() / PLATFORM_PREFIX_RE: поддержка префикса «Epic Games (...) - »
+   и отбрасывание технических пометок вроде «(Game, PC)».
+2. make_placeholder_image(): если обложка не скачалась (403/нет image_url),
+   генерируется брендированная картинка-заглушка с лого, бейджем и названием.
 """
 
 import os
@@ -846,6 +858,10 @@ def translate_to_ru(text: str, cache: dict) -> str:
 def _clean_english_title(title: str) -> str:
     t = (title or "").strip()
     t = re.sub(
+        r'^(?:Epic Games Store|Epic Games|Steam|GOG|Humble)\s*\([^)]*\)\s*[-\u2013\u2014]\s*',
+        '', t, flags=re.I,
+    )
+    t = re.sub(
         r'\s*\((?:Epic Games|Steam|GOG|Ubisoft|EA|itch\.io|PC)[^)]*\)\s*',
         ' ', t, flags=re.I,
     )
@@ -1264,6 +1280,54 @@ def to_jpeg(data: bytes) -> bytes:
         return b""
 
 
+def make_placeholder_image(title: str, discount_text: str = "") -> bytes:
+    """v5.16.7: брендированная картинка-заглушка, если обложка не скачалась."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        W, H = 616, 353
+        img = Image.new("RGBA", (W, H), (24, 26, 38, 255))
+        draw = ImageDraw.Draw(img)
+
+        # мягкий вертикальный градиент
+        for y in range(H):
+            t = y / max(1, H - 1)
+            r = int(22 + 26 * t)
+            g = int(26 + 28 * t)
+            b = int(40 + 44 * t)
+            draw.line([(0, y), (W, y)], fill=(r, g, b, 255))
+
+        # декоративные круги
+        draw.ellipse([(W - 190, -70), (W + 50, 170)], fill=(60, 80, 140, 55))
+        draw.ellipse([(-80, H - 130), (180, H + 110)], fill=(140, 50, 70, 55))
+
+        try:
+            font_center = ImageFont.truetype("font.ttf", 34)
+        except Exception:
+            font_center = ImageFont.load_default()
+
+        text = clean_title(title or "Розыгрыш")
+        if len(text) > 26:
+            text = text[:24].rstrip() + "..."
+
+        # центрируем название в верхней/средней зоне
+        bbox = draw.textbbox((0, 0), text, font=font_center)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        tx = (W - tw) // 2
+        ty = 110
+        draw.text((tx + 2, ty + 2), text, font=font_center, fill=(0, 0, 0, 140))
+        draw.text((tx, ty), text, font=font_center, fill=(255, 255, 255, 240))
+
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, "JPEG", quality=90)
+        base = buf.getvalue()
+        print("[ok] сгенерирована картинка-заглушка")
+        return brand_image(base, title, discount_text)
+    except Exception as e:
+        print(f"[warn] заглушка не сгенерирована: {e}")
+        return b""
+
+
 def brand_image(img_bytes: bytes, title: str, discount_text: str) -> bytes:
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -1356,13 +1420,58 @@ def build_multipart(field: str, filename: str, data: bytes):
     return body, boundary
 
 
+def _upload_photo_via_messages(token: str, group_id: str, image: bytes) -> str:
+    """Загрузка фото через photos.getMessagesUploadServer + saveMessagesPhoto.
+    Работает с ключом сообщества (vk1.a.*), у которого есть право photos.
+    """
+    gid = int(group_id)
+    resp = None
+    last_err = None
+    for params in ({"group_id": gid}, {"peer_id": gid}):
+        try:
+            resp = vk_api("photos.getMessagesUploadServer", token, **params)
+            break
+        except Exception as e:
+            last_err = e
+    if not resp:
+        raise last_err or RuntimeError("getMessagesUploadServer не вернул upload_url")
+
+    body, boundary = build_multipart("photo", "cover.jpg", image)
+    req = urllib.request.Request(resp["upload_url"], data=body, headers={
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "User-Agent": UA,
+    })
+    with urllib.request.urlopen(req, timeout=60) as r:
+        up = json.loads(r.read())
+
+    if "error" in up:
+        raise RuntimeError(f"upload server error: {up['error']}")
+    if not up.get("photo") or not up.get("hash"):
+        raise RuntimeError(f"upload server вернул неполные данные: {up}")
+
+    saved = vk_api(
+        "photos.saveMessagesPhoto", token,
+        server=up["server"], photo=up["photo"], hash=up["hash"]
+    )
+    if saved:
+        p = saved[0]
+        return f"photo{p['owner_id']}_{p['id']}"
+    raise RuntimeError("saveMessagesPhoto вернул пустой список")
+
+
 def upload_photo(token: str, group_id: str, image: bytes, fallback_token: str = "") -> str:
-    """v5.16.2: пробует основной токен, при Access denied — резервный."""
-    tokens = [token]
-    if fallback_token and fallback_token != token:
-        tokens.append(fallback_token)
+    """v5.16.6: загрузка фото в ВК с fallback на getMessagesUploadServer."""
+    tokens = []
+    for t in (token, fallback_token):
+        if t and t not in tokens and not t.startswith("vk2."):
+            tokens.append(t)
+
+    if not tokens:
+        print("[warn] нет подходящего токена для загрузки фото (нужен vk1.a.*)")
+        return ""
 
     for t in tokens:
+        # 1) Пробуем классический стеновой загрузчик (user-токен)
         try:
             resp = vk_api("photos.getWallUploadServer", t, group_id=int(group_id))
             body, boundary = build_multipart("photo", "cover.jpg", image)
@@ -1377,11 +1486,20 @@ def upload_photo(token: str, group_id: str, image: bytes, fallback_token: str = 
             if saved:
                 p = saved[0]
                 att = f"photo{p['owner_id']}_{p['id']}"
-                print(f"[ok] картинка загружена: {att}")
+                print(f"[ok] картинка загружена (wall): {att}")
                 return att
-            print("[warn] saveWallPhoto вернул пустой список — пост без картинки")
+            print("[warn] saveWallPhoto вернул пустой список")
         except Exception as e:
-            print(f"[warn] загрузка картинки не удалась (токен {t[:6]}...): {e}")
+            print(f"[warn] wall-загрузка не удалась (токен {t[:6]}...): {e}")
+
+        # 2) Fallback: messages upload server (работает с ключом сообщества)
+        try:
+            att = _upload_photo_via_messages(t, group_id, image)
+            print(f"[ok] картинка загружена (messages): {att}")
+            return att
+        except Exception as e:
+            print(f"[warn] messages-загрузка не удалась (токен {t[:6]}...): {e}")
+
     return ""
 
 
@@ -1496,7 +1614,7 @@ def extract_deadline(text: str) -> str:
 
 
 PLATFORM_PREFIX_RE = re.compile(
-    r'^(?P<store>Apple App Store|Google Play|Epic Mobile|Epic Games Store|'
+    r'^(?P<store>Apple App Store|Google Play|Epic Mobile|Epic Games Store|Epic Games|'
     r'Steam|GOG|Humble)\s*\((?P<plat>[^)]*)\)\s*[-\u2013\u2014]\s*(?P<name>.+)$',
     re.I)
 
@@ -1510,6 +1628,8 @@ def clean_title(raw: str) -> str:
     if not name:
         return raw
     low = plat.lower()
+    if low in ("game, pc", "game", "pc", "games, pc", ""):
+        return name
     if "ios" in low:
         return f"{name} (iOS)"
     if "android" in low:
@@ -1987,6 +2107,12 @@ def main():
         if not img_url and link:
             img_url = fetch_page_image(link)
 
+        discount_text = ""
+        if kind == "deal":
+            discount_text = f"-{obj['pct']}%"
+        elif kind in ("giveaway_group", "mystery"):
+            discount_text = "FREE"
+
         img_bytes = b""
         if img_url:
             img_bytes = download_image(img_url, link)
@@ -1994,16 +2120,15 @@ def main():
                 converted = to_jpeg(img_bytes)
                 if converted:
                     img_bytes = converted
-
-                    discount_text = ""
-                    if kind == "deal":
-                        discount_text = f"-{obj['pct']}%"
-                    elif kind in ("giveaway_group", "mystery"):
-                        discount_text = "FREE"
-                    img_bytes = brand_image(img_bytes, title_for_img, discount_text)
                 else:
                     print("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
+
+        if img_bytes:
+            img_bytes = brand_image(img_bytes, title_for_img, discount_text)
+        else:
+            print("[info] обложка не найдена — генерирую картинку-заглушку")
+            img_bytes = make_placeholder_image(title_for_img, discount_text)
 
         # 4. Сокращаем ссылки
         if kind == "giveaway_group":
@@ -2033,7 +2158,7 @@ def main():
             print(f"[RUBRIC] {rubric} ({kind})")
             print(text)
             print(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
-            print(f"[IMAGE] {img_url if img_bytes else '(картинку найти не удалось)'}")
+            print(f"[IMAGE] {img_url if img_url else ('заглушка' if img_bytes else '(картинку найти не удалось)')}")
             if poll_att:
                 print(f"[POLL] {poll_att}")
             if pub_slot is not None:
@@ -2042,7 +2167,7 @@ def main():
                 print("[info] (dry-run) пост вышел бы сразу")
             continue
 
-        # v5.16.2: пробуем user_token, при отказе — токен сообщества (и наоборот)
+        # v5.16.6: пробуем user_token, при отказе — токен сообщества (и наоборот)
         photo_att = upload_photo(
             user_token or token,
             group_id,
