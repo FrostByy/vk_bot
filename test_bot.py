@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Тесты для бота v5.17.0. Покрывают хрупкие функции, БД и дедупликацию."""
+"""Тесты для бота v5.18.0. Покрывают хрупкие функции, БД и дедупликацию."""
 import datetime
 from datetime import timedelta, timezone
 from unittest.mock import patch
@@ -141,3 +141,23 @@ def test_backfill_giveaway_titles_memory():
     db.add("gamerpower:deathloop (epic games) giveaway")
     bot.backfill_giveaway_titles(db)
     assert "giveaway_title:deathloop" in db
+
+
+# ---------- v5.18.0: TG escape ----------
+
+def test_tg_escape_preserves_bold():
+    assert bot._tg_escape("<b>A & B</b>") == "<b>A &amp; B</b>"
+    assert bot._tg_escape("x < y & z > w") == "x &lt; y &amp; z &gt; w"
+    assert bot._tg_escape("no tags") == "no tags"
+    assert bot._tg_escape("") == ""
+
+
+# ---------- v5.18.0: parse price ----------
+
+def test_parse_price_to_cents():
+    assert bot._parse_price_to_cents("1 299 ₽") == 129900
+    assert bot._parse_price_to_cents("19.99 $") == 1999
+    assert bot._parse_price_to_cents("19,99 €") == 1999
+    assert bot._parse_price_to_cents("Бесплатно") == 0
+    assert bot._parse_price_to_cents("Free") == 0
+    assert bot._parse_price_to_cents("") is None

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Обменивает VK_REFRESH_TOKEN на свежий access-токен и запускает бота.
 
@@ -9,12 +10,21 @@ Rotate refresh token в Actions обновит им секрет VK_REFRESH_TOKE
 import json
 import os
 import runpy
+import sys
 import urllib.request
 
 CLIENT_ID = "54876735"
 BOT_FILE = "vk_giveaways_bot.py"
 RT_FILE = "vk_refresh_new.txt"
-# SSL_CONTEXT удалён: проверка сертификата id.vk.com обязательна.
+
+
+def _alert(msg: str):
+    print("[alert]", msg)
+    try:
+        import notify_tg
+        notify_tg.send_alert(msg)
+    except Exception as e:
+        print("[warn] не удалось отправить алерт в Telegram:", e)
 
 
 def refresh_access_token(refresh_token: str, device_id: str) -> dict:
@@ -30,7 +40,6 @@ def refresh_access_token(refresh_token: str, device_id: str) -> dict:
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"},
     )
-    # Проверка SSL включена по умолчанию — это безопасно.
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read())
 
@@ -46,6 +55,10 @@ def main():
         except Exception as e:
             print("[warn] обмен refresh-токена не удался:", e,
                   "— бот пойдёт с текущим VK_USER_TOKEN")
+            _alert(
+                f"⚠️ VK refresh не удался: {e}. "
+                f"Проверь VK_REFRESH_TOKEN и VK_DEVICE_ID в секретах."
+            )
         else:
             token = resp.get("access_token")
             if token:
@@ -60,12 +73,23 @@ def main():
                     print("[info] refresh-токен не изменился — секрет трогать не нужно")
                 else:
                     print("[warn] ВК не выдал новый refresh-токен — секрет останется прежним")
+                    _alert(
+                        "⚠️ VK не выдал новый refresh-токен. "
+                        "После истечения access-токена бот может перестать публиковать."
+                    )
             else:
-                print("[warn] ВК не дал access_token:",
-                      resp.get("error_description", resp))
+                desc = resp.get("error_description") or str(resp)
+                print("[warn] ВК не дал access_token:", desc)
+                _alert(f"⚠️ VK не дал access_token: {desc}")
 
     runpy.run_path(BOT_FILE, run_name="__main__")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        _alert(f"🚨 vk_refresh_launcher упал: {type(e).__name__}: {e}")
+        sys.exit(1)

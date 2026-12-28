@@ -73,15 +73,10 @@ jobs:
       #
       # if: always() — КРИТИЧНО для health-check (v5.13.3):
       # если «Run bot» упал, health.json всё равно должен долететь до репо.
-      # update_health() вызывается в начале main(), и по свежему last_run
-      # healthcheck понимает «бот запускался, но молчит» — точный диагноз.
-      # Без always() шаг не выполнится, health.json потеряется, и healthcheck
-      # через сутки соврёт «бот не запускался», хотя он падал.
       #
       # git add -A + pull --rebase:
       #  - -A добавляет и seen.json, и health.json, и молча пропускает
-      #    отсутствующие пути (первый прогон после деплоя: health.json
-      #    ещё нет, а без -A git add упадёт на pathspec);
+      #    отсутствующие пути;
       #  - pull --rebase --autostash страхует от race condition при
       #    одновременном ручном и cron-запуске.
       - name: Commit state

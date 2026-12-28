@@ -1,6 +1,6 @@
 name: Health check
 
-# v5.13.3: раз в день проверяем, что бот жив и что-то публикует.
+# v5.18.0: раз в день проверяем, что бот жив и что-то публикует.
 # Отдельный workflow — не зависит от vk_giveaways.yaml:
 # если основной упадёт, healthcheck всё равно отработает и алертнёт.
 
@@ -27,4 +27,6 @@ jobs:
           VK_TOKEN: ${{ secrets.VK_TOKEN }}
           VK_ADMIN_ID: ${{ secrets.VK_ADMIN_ID }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python healthcheck.py

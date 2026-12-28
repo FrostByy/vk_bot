@@ -1,25 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.17.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.18.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
-... (предыдущая история версий сохранена) ...
-
-Начиная с v5.17.0:
-1. Дедлайн в постах: extract_deadline понимает русские и английские даты,
-   end_date от GamerPower; deadline_block добавлен в шаблоны.
-2. SeenDB: колонка added_at + TTL 30 дней для ключей раздач/скидок (кроме __sched).
-3. GamerPower: парсинг worth и end_date; сортировка сборок по worth.
-4. is_free_weekend реально выбирает CTA_WEEKEND_TEXT.
-5. Хэштеги платформ (#EpicGames, #Steam, #GOG, #itchio, #PSPlus, #GamerPower, #VKPlay).
-6. Опросы ВК и для сборок раздач.
-7. Логирование в bot.log с ротацией (1 МБ).
-8. clean_summary: очистка HTML/URL в summary.
-9. download_image: блокировка приватных IP/локальных хостов.
-10. Троттлинг VK API (~3 запроса/сек).
-11. Steam 100% скидки / free weekend больше не отбрасываются (FREE deal).
-12. Сохранение обложек в static/covers/{post_id}.jpg + колонки cover_file/discount.
-13. CLI --backfill-covers для старых постов.
+Начиная с v5.18.0:
+1. Steam Search HTML (_merge_steam_search_games) — обходит лимит featuredcategories 10 specials/регион.
+2. DLC/издания: cc=ru&l=russian, count=30.
+3. CheapShark API — скидки GOG/Epic/Humble/Fanatical и др.
+4. Дедуп 100% Steam ↔ раздачи: не публикуем одну игру дважды.
+5. cleanup_orphan_covers: удаление старых обложек из static/covers.
+6. _tg_escape: экранирование &, <, > для Telegram HTML.
+7. make_collage: коллаж 2×2 для сборок раздач.
+8. ENABLE_VKPLAY env: 0/false — отключить парсер VK Play.
 """
 
 import os
@@ -142,6 +134,8 @@ RATING_TTL_DAYS = 7
 ENABLE_RU_TRANSLATION = os.environ.get("ENABLE_RU_TRANSLATION", "1") not in ("0", "false", "False")
 TRANSLATE_TITLES = os.environ.get("TRANSLATE_TITLES", "0") in ("1", "true", "True", "yes")
 TRANSLATE_CACHE_FILE = "translate_cache.json"
+ENABLE_VKPLAY = os.environ.get("ENABLE_VKPLAY", "1") not in ("0", "false", "False")
+ENABLE_CHEAPSHARK = os.environ.get("ENABLE_CHEAPSHARK", "1") not in ("0", "false", "False")
 
 ENABLE_POLLS = True
 
@@ -188,6 +182,9 @@ STEAM_MIN_RATING = 70
 STEAM_EXTRA_MIN_DISCOUNT = 70
 STEAM_MAX_EXTRA_PER_RUN = 1
 
+CHEAPSHARK_MAX_PER_RUN = 2
+CHEAPSHARK_MIN_SAVINGS = 70
+
 BLOCK_WORDS = ["nsfw", "adult", "18+", "asset", "template"]
 
 RUBRIC_FILTERS = {
@@ -212,6 +209,7 @@ EMOJI = {
     "PS Plus": "🎮",
     "Скидки Steam": "🔥",
     "Скидки Steam (DLC)": "🧩",
+    "Скидки (магазины)": "🛒",
     "VK Play": "🟦",
 }
 
@@ -227,13 +225,14 @@ HASHTAGS = {
     "PS Plus": "#PSPlus",
     "Скидки Steam": "#Steam",
     "Скидки Steam (DLC)": "#Steam",
+    "Скидки (магазины)": "#скидки",
     "VK Play": "#VKPlay",
 }
 
 CURRENCY_SYMBOL = {"RUB": "₽", "KZT": "₸", "USD": "$", "EUR": "€"}
 
 
-def rubric_hashtag(rubric: str) -> str:
+def rubric_hashtag(rubric):
     return HASHTAGS.get(rubric, "#игры")
 
 
@@ -335,6 +334,7 @@ class SeenDB:
             "DELETE FROM seen WHERE added_at IS NOT NULL AND added_at < ? AND ("
             "key LIKE 'giveaway_title:%' OR key LIKE 'gamerpower:%' "
             "OR key LIKE 'vkplay:%' OR key LIKE 'epic-mystery:%' "
+            "OR key LIKE 'cheapshark:%' "
             "OR key LIKE 'steam:%' OR key LIKE 'steam_extra:%' "
             "OR key LIKE 'http%')",
             (ttl_cutoff,),
@@ -592,7 +592,6 @@ def _parse_worth(raw):
 
 
 def fetch_gamerpower():
-    """v5.17.0: worth/end_date + стабильные ключи + чистые заголовки."""
     platforms = ["pc", "steam", "epic-games-store", "ubisoft", "gog", "itch.io"]
     all_items = {}
 
@@ -654,7 +653,9 @@ def fetch_gamerpower():
 # ============================ VK Play API ============================
 
 def fetch_vkplay_deals(seen):
-    """v5.16.2: HTML-фолбэк первым, затем JSON-эндпоинты."""
+    if not ENABLE_VKPLAY:
+        return []
+
     results = []
 
     endpoints = [
@@ -770,6 +771,114 @@ def fetch_vkplay_deals(seen):
     else:
         log("[info] VK Play — ничего не найдено (API мог быть недоступен)")
     return results
+
+
+# ============================ CheapShark API (v5.18.0) ============================
+
+def fetch_cheapshark_deals(seen, cache=None, min_savings=None, limit=None):
+    if not ENABLE_CHEAPSHARK:
+        return []
+    if min_savings is None:
+        min_savings = CHEAPSHARK_MIN_SAVINGS
+    if limit is None:
+        limit = CHEAPSHARK_MAX_PER_RUN
+
+    try:
+        stores_raw = json.loads(
+            http_get("https://www.cheapshark.com/api/1.0/stores", timeout=15)
+            .decode("utf-8", "ignore")
+        )
+        stores = {str(s.get("storeID")): s.get("storeName", "") for s in stores_raw}
+    except Exception as e:
+        log(f"[warn] CheapShark stores недоступны: {e}")
+        stores = {}
+
+    url = (
+        "https://www.cheapshark.com/api/1.0/deals"
+        f"?savings={min_savings}&pageSize=40&sortBy=Savings&desc=1"
+    )
+    try:
+        deals = json.loads(http_get(url, timeout=20).decode("utf-8", "ignore"))
+        if not isinstance(deals, list):
+            log("[warn] CheapShark: ответ не список")
+            return []
+    except Exception as e:
+        log(f"[warn] CheapShark deals недоступны: {e}")
+        return []
+
+    out = []
+    for d in deals:
+        sid = str(d.get("storeID", ""))
+        if sid == "1":
+            continue
+        title = html.unescape(d.get("title") or "").strip()
+        if not title:
+            continue
+        if any(w in title.lower() for w in BLOCK_WORDS):
+            continue
+
+        try:
+            savings = int(float(d.get("savings") or 0))
+        except Exception:
+            savings = 0
+        if savings < min_savings:
+            continue
+
+        rating_pct = None
+        if d.get("steamRatingPercent") not in (None, "", "0"):
+            try:
+                rating_pct = int(float(d["steamRatingPercent"]))
+            except Exception:
+                pass
+        if rating_pct is not None and rating_pct < STEAM_MIN_RATING:
+            continue
+
+        deal_id = d.get("dealID") or ""
+        key = f"cheapshark:{deal_id}"
+        if key in seen:
+            continue
+
+        gt = giveaway_title_key(title)
+        if gt and gt in seen:
+            continue
+
+        try:
+            normal = float(d.get("normalPrice") or 0)
+            sale = float(d.get("salePrice") or 0)
+        except Exception:
+            normal, sale = 0.0, 0.0
+
+        store_name = stores.get(sid) or f"Store {sid}"
+        steam_appid = d.get("steamAppID") or ""
+        img_url = steam_header_url(steam_appid) if steam_appid else ""
+        total = 0
+        try:
+            total = int(float(d.get("steamRatingCount") or 0))
+        except Exception:
+            total = 0
+
+        out.append({
+            "title": title,
+            "link": f"https://www.cheapshark.com/redirect?dealID={deal_id}",
+            "image_url": img_url,
+            "discount": {
+                store_name: f"{normal:.2f}$ → {sale:.2f}$ (−{savings}%)"
+            },
+            "rating": (
+                rating_desc_ru(rating_pct) if rating_pct else "",
+                rating_pct,
+                total,
+            ),
+            "key": key,
+            "pct": savings,
+            "is_lowest": False,
+        })
+
+    out.sort(key=lambda x: x["pct"], reverse=True)
+    out = out[:limit]
+    if out:
+        log(f"[ok] CheapShark — скидок к публикации: {len(out)}")
+    return out
 
 
 # ============================ RSS Генератор ============================
@@ -967,6 +1076,92 @@ def localize_deal(deal, cache):
 
 # ============================ Скидки Steam ============================
 
+def _parse_price_to_cents(s):
+    if not s:
+        return None
+    if "Бесплатно" in s or "Free" in s:
+        return 0
+    t = re.sub(r"[^\d.,]", "", str(s)).replace(",", ".")
+    if not t:
+        return None
+    try:
+        if "." in t:
+            return int(round(float(t) * 100))
+        return int(t) * 100
+    except Exception:
+        return None
+
+
+def _merge_steam_search_games(games, seen, pages=2, count=50):
+    row_re = re.compile(
+        r'<a\b[^>]*?\bdata-ds-appid="(\d+)"[^>]*>.*?</a>',
+        re.S,
+    )
+    for page in range(pages):
+        params = urllib.parse.urlencode({
+            "query": "", "start": page * count, "count": count,
+            "specials": 1, "category1": 998,
+            "cc": "ru", "l": "russian", "infinite": 1,
+        })
+        url = f"https://store.steampowered.com/search/results/?{params}"
+        try:
+            data = json.loads(
+                http_get(url, timeout=25, headers={"User-Agent": STEAM_UA})
+                .decode("utf-8", "ignore")
+            )
+        except Exception as e:
+            log(f"[warn] Steam search page {page} недоступна: {e}")
+            break
+
+        html_str = html.unescape(data.get("search_html", ""))
+        for m in row_re.finditer(html_str):
+            block = m.group(0)
+            appid = m.group(1)
+            if f"steam:{appid}" in seen:
+                continue
+
+            tm = re.search(r'<span class="title">([^<]+)</span>', block)
+            dm = re.search(r'data-discount="(\d+)"', block)
+            om = re.search(r'<div class="discount_original_price">([^<]+)</div>', block)
+            fm = re.search(r'<div class="discount_final_price">([^<]+)</div>', block)
+            if not (tm and dm and om and fm):
+                continue
+
+            pct = int(dm.group(1))
+            if pct < STEAM_MIN_DISCOUNT:
+                continue
+
+            title = html.unescape(tm.group(1)).strip()
+            orig_s = html.unescape(om.group(1)).strip()
+            final_s = html.unescape(fm.group(1)).strip()
+
+            rating_pct = None
+            rtm = re.search(r'data-tooltip-html="([^"]+)"', block)
+            if rtm:
+                tip = html.unescape(rtm.group(1))
+                pm = re.search(r'(\d{1,3})\s*%', tip)
+                if pm:
+                    rating_pct = int(pm.group(1))
+
+            g = games.setdefault(appid, {
+                "title": title,
+                "discount": dict(),
+                "pct_max": 0,
+                "final_price_cents": None,
+                "currency": None,
+                "rating_hint": None,
+            })
+            if not g.get("title"):
+                g["title"] = title
+            g["discount"]["Россия"] = f"{orig_s} → {final_s} (−{pct}%)"
+            g["pct_max"] = max(g["pct_max"], pct)
+            g["final_price_cents"] = _parse_price_to_cents(final_s)
+            g["currency"] = "RUB"
+            if rating_pct is not None:
+                g["rating_hint"] = (rating_pct, 0)
+        time.sleep(0.5)
+
+
 def fmt_price(cents, currency):
     sym = CURRENCY_SYMBOL.get(currency, currency)
     value = cents / 100
@@ -1158,6 +1353,7 @@ def fetch_steam_deals(regions, min_discount, limit, seen, cache=None):
                             "pct_max": 0,
                             "final_price_cents": None,
                             "currency": None,
+                            "rating_hint": None,
                         })
                         g["discount"][label] = (
                             f"{fmt_price(orig, it.get('currency', cur))} → Бесплатно (100%)"
@@ -1176,6 +1372,7 @@ def fetch_steam_deals(regions, min_discount, limit, seen, cache=None):
                     "pct_max": 0,
                     "final_price_cents": None,
                     "currency": None,
+                    "rating_hint": None,
                 })
                 g["discount"][label] = (
                     f"{fmt_price(orig, it.get('currency', cur))} → "
@@ -1187,6 +1384,8 @@ def fetch_steam_deals(regions, min_discount, limit, seen, cache=None):
                     g["final_price_cents"] = final
                     g["currency"] = "RUB"
 
+    _merge_steam_search_games(games, seen, pages=2, count=50)
+
     out = list()
     for appid, g in games.items():
         if not g["discount"]:
@@ -1195,7 +1394,12 @@ def fetch_steam_deals(regions, min_discount, limit, seen, cache=None):
         if key in seen:
             continue
 
-        rating_pct, rating_desc, n_reviews = fetch_steam_rating(appid, cache)
+        hint = g.get("rating_hint")
+        if hint:
+            rating_pct, n_reviews = hint
+            rating_desc = rating_desc_ru(rating_pct)
+        else:
+            rating_pct, rating_desc, n_reviews = fetch_steam_rating(appid, cache)
 
         min_required_discount = 70
         if rating_pct is not None:
@@ -1256,7 +1460,11 @@ DLC_PATTERN = re.compile(
 def fetch_steam_extra_deals(seen):
     results = []
     for cat_name, cat_id in [("DLC", "21"), ("Издание", "996")]:
-        url = f"https://store.steampowered.com/search/results/?query&start=0&count=10&specials=1&category1={cat_id}&infinite=1"
+        url = (
+            f"https://store.steampowered.com/search/results/"
+            f"?query&start=0&count=30&specials=1&category1={cat_id}"
+            f"&cc=ru&l=russian&infinite=1"
+        )
         try:
             data = json.loads(
                 http_get(url, headers={"User-Agent": STEAM_UA}).decode("utf-8", "ignore")
@@ -1419,6 +1627,45 @@ def make_placeholder_image(title, discount_text=""):
         return b""
 
 
+def make_collage(items, discount_text="FREE"):
+    try:
+        from PIL import Image
+    except Exception as e:
+        log(f"[warn] make_collage: {e}")
+        return b""
+
+    imgs = []
+    for it in items[:4]:
+        iu = it.get("image_url") or ""
+        if not iu:
+            continue
+        raw = download_image(iu, it.get("link", ""))
+        if not raw:
+            continue
+        raw = to_jpeg(raw) or raw
+        try:
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+            imgs.append(im)
+        except Exception:
+            pass
+
+    if len(imgs) < 2:
+        return b""
+
+    cell_w, cell_h = 400, 225
+    canvas = Image.new("RGBA", (cell_w * 2, cell_h * 2), (18, 20, 30, 255))
+    for i, im in enumerate(imgs[:4]):
+        im.thumbnail((cell_w, cell_h), Image.Resampling.LANCZOS)
+        x = (i % 2) * cell_w + (cell_w - im.width) // 2
+        y = (i // 2) * cell_h + (cell_h - im.height) // 2
+        canvas.paste(im, (x, y))
+
+    buf = io.BytesIO()
+    canvas.convert("RGB").save(buf, "JPEG", quality=90)
+    log("[ok] коллаж собран из первых 4 обложек")
+    return brand_image(buf.getvalue(), f"Подборка | {len(items)} игр", discount_text)
+
+
 def brand_image(img_bytes, title, discount_text):
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -1540,6 +1787,32 @@ def save_cover(img_bytes, post_id):
     except Exception as e:
         log(f"[warn] обложка не сохранена: {e}")
         return ""
+
+
+def cleanup_orphan_covers(db):
+    try:
+        cur = db.conn.cursor()
+        cur.execute(
+            "SELECT cover_file FROM published_posts "
+            "WHERE cover_file IS NOT NULL AND cover_file != ''"
+        )
+        keep = {os.path.basename(r[0]) for r in cur.fetchall() if r[0]}
+        if not os.path.isdir(COVERS_DIR):
+            return
+        removed = 0
+        for fn in os.listdir(COVERS_DIR):
+            if not fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                continue
+            if fn not in keep:
+                try:
+                    os.remove(os.path.join(COVERS_DIR, fn))
+                    removed += 1
+                except Exception:
+                    pass
+        if removed:
+            log(f"[ok] удалено старых обложек: {removed}")
+    except Exception as e:
+        log(f"[warn] cleanup_orphan_covers: {e}")
 
 
 def build_multipart(field, filename, data):
@@ -1692,6 +1965,18 @@ def create_vk_poll(token, group_id, question, answers):
     except Exception as e:
         log(f"[warn] Не удалось создать опрос: {e}")
         return ""
+
+
+# ============================ Telegram escape ============================
+
+def _tg_escape(text):
+    if not text:
+        return ""
+    parts = re.split(r"(</?b>)", text)
+    return "".join(
+        p if p in ("<b>", "</b>") else html.escape(p, quote=False)
+        for p in parts
+    )
 
 
 # ============================ Дедлайн и заголовок ============================
@@ -2155,7 +2440,7 @@ def generate_weekly_digest(db, token, group_id, user_token, dry_run):
         pid, _ = publish(token, group_id, text, "", "", "", None, user_token)
         try:
             import notify_tg
-            notify_tg.send_post(text)
+            notify_tg.send_post(_tg_escape(text))
         except Exception:
             pass
 
@@ -2204,6 +2489,9 @@ def main():
 
     for d in fetch_vkplay_deals(seen):
         queue.append(("VK Play", "deal", d))
+
+    for d in fetch_cheapshark_deals(seen):
+        queue.append(("Скидки (магазины)", "deal", d))
 
     if not dry_run:
         save_ratings_cache(ratings_cache)
@@ -2344,6 +2632,11 @@ def main():
         original_keys = []
 
         if kind == "deal":
+            if obj.get("pct", 0) >= 100:
+                gt = giveaway_title_key(obj.get("title", ""))
+                if gt and gt in seen:
+                    log(f"[skip] 100% скидка уже была как раздача: {obj.get('title', '')[:60]}")
+                    continue
             localize_deal(obj, translate_cache)
             text = build_deal_post(rubric, obj)
             key = obj["key"]
@@ -2356,6 +2649,18 @@ def main():
             title_for_img = obj.get("title", "")
         else:
             items = obj
+            filtered = []
+            for it in items:
+                gt = giveaway_title_key(it)
+                if gt and gt in seen:
+                    log(f"[skip] {it.get('title', '')[:50]} уже в seen — исключаю из сборки")
+                    continue
+                filtered.append(it)
+            if not filtered:
+                log(f"[skip] группа {rubric} полностью состоит из уже опубликованного")
+                continue
+            items = filtered
+
             original_keys = [item_key(it) for it in items]
             key = f"group:{original_keys[0]}" if original_keys else f"group:{rubric}"
 
@@ -2401,11 +2706,7 @@ def main():
                 log(f"[skip] {title_for_img[:40]} — битая ссылка, пропускаю пост")
                 continue
 
-        img_url = (obj.get("image_url", "") if kind != "giveaway_group"
-                   else items[0].get("image_url", ""))
-        if not img_url and link:
-            img_url = fetch_page_image(link)
-
+        img_url = ""
         discount_text = ""
         if kind == "deal":
             pct = obj.get("pct", 0)
@@ -2414,21 +2715,28 @@ def main():
             discount_text = "FREE"
 
         img_bytes = b""
-        if img_url:
-            img_bytes = download_image(img_url, link)
-            if img_bytes:
-                converted = to_jpeg(img_bytes)
-                if converted:
-                    img_bytes = converted
-                else:
-                    log("[warn] картинка не конвертирована — пост без картинки")
-                    img_bytes = b""
+        if kind == "giveaway_group" and len(items) > 1:
+            img_bytes = make_collage(items, discount_text) or b""
 
-        if img_bytes:
-            img_bytes = brand_image(img_bytes, title_for_img, discount_text)
-        else:
-            log("[info] обложка не найдена — генерирую картинку-заглушку")
-            img_bytes = make_placeholder_image(title_for_img, discount_text)
+        if not img_bytes:
+            img_url = (obj.get("image_url", "") if kind != "giveaway_group"
+                       else items[0].get("image_url", ""))
+            if not img_url and link:
+                img_url = fetch_page_image(link)
+            if img_url:
+                img_bytes = download_image(img_url, link)
+                if img_bytes:
+                    converted = to_jpeg(img_bytes)
+                    if converted:
+                        img_bytes = converted
+                    else:
+                        log("[warn] картинка не конвертирована — пост без картинки")
+                        img_bytes = b""
+            if img_bytes:
+                img_bytes = brand_image(img_bytes, title_for_img, discount_text)
+            else:
+                log("[info] обложка не найдена — генерирую картинку-заглушку")
+                img_bytes = make_placeholder_image(title_for_img, discount_text)
 
         if kind == "giveaway_group":
             for it in items:
@@ -2464,7 +2772,15 @@ def main():
             log(f"[RUBRIC] {rubric} ({kind})")
             log(text)
             log(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
-            log(f"[IMAGE] {img_url if img_url else ('заглушка' if img_bytes else '(картинку найти не удалось)')}")
+            if img_bytes:
+                if img_url:
+                    log(f"[IMAGE] {img_url}")
+                elif kind == "giveaway_group" and len(items) > 1:
+                    log(f"[IMAGE] коллаж из {len(items)} обложек")
+                else:
+                    log("[IMAGE] заглушка")
+            else:
+                log("[IMAGE] (картинку найти не удалось)")
             if poll_att:
                 log(f"[POLL] {poll_att}")
             if pub_slot is not None:
@@ -2491,6 +2807,11 @@ def main():
                     gt = giveaway_title_key(it)
                     if gt:
                         seen.add(gt)
+            elif kind == "deal" and obj.get("pct", 0) >= 100:
+                gt = giveaway_title_key(obj.get("title", ""))
+                if gt:
+                    seen.add(gt)
+
             seen.add(key)
 
             if pub_slot is not None and sched_key:
@@ -2539,7 +2860,7 @@ def main():
                         tg_kwargs["button_url"] = link
                 except Exception:
                     pass
-                notify_tg.send_post(text, **tg_kwargs)
+                notify_tg.send_post(_tg_escape(text), **tg_kwargs)
 
                 if kind == "deal":
                     try:
@@ -2565,6 +2886,7 @@ def main():
         generate_rss(seen)
         generate_weekly_digest(seen, token, group_id, user_token, dry_run)
         save_translate_cache(translate_cache)
+        cleanup_orphan_covers(seen)
 
 
 if __name__ == "__main__":
