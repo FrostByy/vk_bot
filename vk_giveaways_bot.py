@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.18.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.18.1 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Начиная с v5.18.0:
 1. Steam Search HTML (_merge_steam_search_games) — обходит лимит featuredcategories 10 specials/регион.
@@ -12,6 +12,11 @@ VK Giveaways Bot v5.18.0 — публикует бесплатные игры И
 6. _tg_escape: экранирование &, <, > для Telegram HTML.
 7. make_collage: коллаж 2×2 для сборок раздач.
 8. ENABLE_VKPLAY env: 0/false — отключить парсер VK Play.
+
+v5.18.1:
+9. Telegram-альбом для сборок раздач: если notify_tg.send_post принимает
+   images_urls — передаём список обложек, Telegram сам их скачает и покажет
+   альбомом. Fallback: коллаж (image_bytes) → одиночное фото (image_url) → текст.
 """
 
 import os
@@ -2632,6 +2637,7 @@ def main():
         original_keys = []
 
         if kind == "deal":
+            # v5.18.0: 100% скидка, уже опубликованная как раздача — пропускаем
             if obj.get("pct", 0) >= 100:
                 gt = giveaway_title_key(obj.get("title", ""))
                 if gt and gt in seen:
@@ -2649,6 +2655,7 @@ def main():
             title_for_img = obj.get("title", "")
         else:
             items = obj
+            # v5.18.0: отфильтровать игры, уже опубликованные как 100% скидка/раздача
             filtered = []
             for it in items:
                 gt = giveaway_title_key(it)
@@ -2858,6 +2865,15 @@ def main():
                         tg_kwargs["when"] = pub_slot
                     if "button_url" in sig.parameters:
                         tg_kwargs["button_url"] = link
+                    # v5.18.1: для сборок — альбом из обложек (Telegram сам их скачает)
+                    if ("images_urls" in sig.parameters
+                            and kind == "giveaway_group" and len(items) > 1):
+                        urls = [
+                            it.get("image_url", "") for it in items
+                            if it.get("image_url")
+                        ]
+                        if len(urls) >= 2:
+                            tg_kwargs["images_urls"] = urls
                 except Exception:
                     pass
                 notify_tg.send_post(_tg_escape(text), **tg_kwargs)
