@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.16.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.16.8 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
@@ -51,6 +51,15 @@ VK Giveaways Bot v5.16.7 — публикует бесплатные игры И
    и отбрасывание технических пометок вроде «(Game, PC)».
 2. make_placeholder_image(): если обложка не скачалась (403/нет image_url),
    генерируется брендированная картинка-заглушка с лого, бейджем и названием.
+
+Начиная с v5.16.8:
+1. Кросс-источниковая дедупликация раздач по нормализованному названию игры
+   (normalize_title / giveaway_title_key / backfill_giveaway_titles).
+2. При публикации сборки (giveaway_group) названия всех вошедших игр помечаются
+   в seen, чтобы другие источники (Epic, GOG и т.п.) не запостили их повторно.
+3. Внутри одного запуска дубли также отсекаются через run_giveaway_titles.
+4. backfill_giveaway_titles() разбирает уже опубликованные посты и старые ключи
+   gamerpower:*, чтобы старые дубли не всплыли после обновления.
 """
 
 import os
@@ -1289,7 +1298,6 @@ def make_placeholder_image(title: str, discount_text: str = "") -> bytes:
         img = Image.new("RGBA", (W, H), (24, 26, 38, 255))
         draw = ImageDraw.Draw(img)
 
-        # мягкий вертикальный градиент
         for y in range(H):
             t = y / max(1, H - 1)
             r = int(22 + 26 * t)
@@ -1297,7 +1305,6 @@ def make_placeholder_image(title: str, discount_text: str = "") -> bytes:
             b = int(40 + 44 * t)
             draw.line([(0, y), (W, y)], fill=(r, g, b, 255))
 
-        # декоративные круги
         draw.ellipse([(W - 190, -70), (W + 50, 170)], fill=(60, 80, 140, 55))
         draw.ellipse([(-80, H - 130), (180, H + 110)], fill=(140, 50, 70, 55))
 
@@ -1310,7 +1317,6 @@ def make_placeholder_image(title: str, discount_text: str = "") -> bytes:
         if len(text) > 26:
             text = text[:24].rstrip() + "..."
 
-        # центрируем название в верхней/средней зоне
         bbox = draw.textbbox((0, 0), text, font=font_center)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
         tx = (W - tw) // 2
@@ -1800,6 +1806,65 @@ def item_key(item: dict) -> str:
     return item.get("key") or item.get("link") or item.get("title", "")
 
 
+def normalize_title(raw: str) -> str:
+    """v5.16.8: нормализует название игры для кросс-источниковой дедупликации."""
+    if not raw:
+        return ""
+    t = _clean_english_title(raw)
+    t = clean_title(t)
+    t = re.sub(r'\s*\((?:game|pc|games)[^)]*\)\s*', ' ', t, flags=re.I)
+    t = re.sub(
+        r'\b(?:free|giveaway|раздача|раздают|бесплатно|халява|ключ|key)\b',
+        ' ', t, flags=re.I,
+    )
+    t = t.lower()
+    t = re.sub(r'[^a-zа-яё0-9]+', ' ', t, flags=re.I)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t
+
+
+def giveaway_title_key(item_or_title) -> str:
+    """v5.16.8: стабильный ключ раздачи по названию (не зависит от источника)."""
+    if isinstance(item_or_title, dict):
+        title = item_or_title.get("title", "")
+    else:
+        title = str(item_or_title or "")
+    norm = normalize_title(title)
+    if not norm or len(norm) < 2:
+        return ""
+    return f"giveaway_title:{norm}"
+
+
+def backfill_giveaway_titles(db: SeenDB):
+    """v5.16.8: помечает уже опубликованные раздачи, чтобы старые дубли не всплыли."""
+    try:
+        cur = db.conn.cursor()
+        # 1) старые ключи GamerPower (gamerpower:<raw title>)
+        cur.execute("SELECT key FROM seen WHERE key LIKE 'gamerpower:%'")
+        for (k,) in cur.fetchall():
+            raw = k.split(':', 1)[1] if ':' in k else k
+            gt = giveaway_title_key(raw)
+            if gt:
+                db.add(gt)
+        # 2) заголовки из опубликованных постов-раздач
+        cur.execute("SELECT title, text FROM published_posts")
+        for title, text in cur.fetchall():
+            if not text:
+                continue
+            if '#раздача' not in text and '#халява' not in text:
+                continue
+            for m in re.finditer(r'<b>(.*?)</b>', text, re.S):
+                gt = giveaway_title_key(m.group(1))
+                if gt:
+                    db.add(gt)
+            if title:
+                gt = giveaway_title_key(title)
+                if gt:
+                    db.add(gt)
+    except Exception as e:
+        print(f"[warn] backfill giveaway titles не удался: {e}")
+
+
 def update_health(post_title: str = None, post_source: str = None):
     try:
         now = datetime.now(ZoneInfo(SCHEDULE_TZ)).isoformat(timespec="seconds")
@@ -1911,6 +1976,9 @@ def main():
     ratings_cache = load_ratings_cache()
     translate_cache = load_translate_cache()
 
+    if not dry_run:
+        backfill_giveaway_titles(seen)
+
     queue = list()  # (rubric, kind, obj)
 
     # --- Скидки Steam в приоритете ---
@@ -1932,6 +2000,7 @@ def main():
     # --- Раздачи из лент ---
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
     raw = list()  # (rubric, item, key)
+    run_giveaway_titles = set()
 
     feeds = list(FEEDS)
     if datetime.now(timezone.utc).weekday() == AMAZON_WEEKDAY:
@@ -1980,6 +2049,17 @@ def main():
                 need = RUBRIC_FILTERS.get(rubric)
                 if need and not any(w in it["title"].lower() for w in need):
                     continue
+
+                if rubric == "Epic Games Store" and is_epic_mystery(it):
+                    raw.append((rubric, it, key))
+                    continue
+
+                gt = giveaway_title_key(it)
+                if gt and (gt in seen or gt in run_giveaway_titles):
+                    print(f"[skip] дубль раздачи (title): {it.get('title', '')[:60]}")
+                    continue
+                if gt:
+                    run_giveaway_titles.add(gt)
                 raw.append((rubric, it, key))
 
     for it in fetch_gamerpower():
@@ -1987,8 +2067,16 @@ def main():
         pub = it.get("published")
         if pub and pub < cutoff:
             continue
-        if key not in seen:
-            raw.append(("GamerPower", it, key))
+        if key in seen:
+            continue
+
+        gt = giveaway_title_key(it)
+        if gt and (gt in seen or gt in run_giveaway_titles):
+            print(f"[skip] дубль раздачи (title, GamerPower): {it.get('title', '')[:60]}")
+            continue
+        if gt:
+            run_giveaway_titles.add(gt)
+        raw.append(("GamerPower", it, key))
 
     giveaways = [(r, it) for r, it, k in raw if k not in seen]
 
@@ -2182,6 +2270,10 @@ def main():
             if kind == "giveaway_group":
                 for ok in original_keys:
                     seen.add(ok)
+                for it in items:
+                    gt = giveaway_title_key(it)
+                    if gt:
+                        seen.add(gt)
             seen.add(key)
 
             if pub_slot is not None and sched_key:
