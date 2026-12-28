@@ -1,65 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.16.8 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.17.0 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 ... (предыдущая история версий сохранена) ...
 
-Начиная с v5.16.0:
-1. Дайджест собирает топ-3 любых постов за неделю (не только скидок Steam).
-2. Добавлен парсер скидок и бесплатных игр из VK Play.
-3. GamerPower расширен на платформы Ubisoft, EA, Epic, GOG.
-
-Начиная с v5.16.1:
-1. GamerPower: правильные имена платформ (itch.io, epic-games-store, ubisoft, gog, steam, pc).
-2. VK Play: рабочие эндпоинты + HTML-фолбэк; нормализация относительных URL;
-   корректное различение «Бесплатно» vs «−N%».
-3. SeenDB._cleanup: чистим и ключи __sched:digest:% (раньше они жили вечно).
-4. build_deal_post: не печатаем «Отзывы: неизвестно», если рейтинга нет.
-
-Начиная с v5.16.2:
-1. Добавлены _format_item_links() и build_post() — совместимость с тестами и all_links.
-2. upload_photo() умеет переключаться между user_token и токеном сообщества.
-3. GamerPower: itch.io вместо itch-io, убран невалидный ea-origin.
-4. VK Play: HTML-фолбэк пробуется первым.
-
-Начиная с v5.16.3:
-1. _format_item_links(): all_links выводятся нумерованным списком «1. url», «2. url»
-   (фикс test_build_post_links_list).
-
-Начиная с v5.16.4:
-1. item_key() приоритетно использует item["key"] — стабильный ключ дедупликации.
-2. GamerPower: стабильный ключ по названию, чистка заголовков от Giveaway/(Epic Games).
-3. В main(): ключи группы сохраняются до мутации ссылок (shorten_url),
-   а группа проверяется по seen перед публикацией — дубли устранены.
-
-Начиная с v5.16.5:
-1. Русский язык в постах: перевод summary через Google Translate (gtx) + кэш
-   translate_cache.json, запасной MyMemory.
-2. Чистка английских служебных слов в заголовках (Giveaway, Steam Key и т.п.).
-3. Названия игр по умолчанию не переводятся; TRANSLATE_TITLES=1 включает перевод и названий.
-4. TEMPLATE_GIVEAWAY_MULTI: «🎁 Новые раздачи | {rubric} ({count})».
-
-Начиная с v5.16.6:
-1. upload_photo(): fallback на photos.getMessagesUploadServer + saveMessagesPhoto —
-   работает с ключом сообщества vk1.a.* (у которого есть право photos).
-2. Токены формата vk2.a.* (VK ID) автоматически отфильтровываются, так как
-   несовместимы с классическими методами VK API.
-
-Начиная с v5.16.7:
-1. clean_title() / PLATFORM_PREFIX_RE: поддержка префикса «Epic Games (...) - »
-   и отбрасывание технических пометок вроде «(Game, PC)».
-2. make_placeholder_image(): если обложка не скачалась (403/нет image_url),
-   генерируется брендированная картинка-заглушка с лого, бейджем и названием.
-
-Начиная с v5.16.8:
-1. Кросс-источниковая дедупликация раздач по нормализованному названию игры
-   (normalize_title / giveaway_title_key / backfill_giveaway_titles).
-2. При публикации сборки (giveaway_group) названия всех вошедших игр помечаются
-   в seen, чтобы другие источники (Epic, GOG и т.п.) не запостили их повторно.
-3. Внутри одного запуска дубли также отсекаются через run_giveaway_titles.
-4. backfill_giveaway_titles() разбирает уже опубликованные посты и старые ключи
-   gamerpower:*, чтобы старые дубли не всплыли после обновления.
+Начиная с v5.17.0:
+1. Дедлайн в постах: extract_deadline понимает русские и английские даты,
+   end_date от GamerPower; deadline_block добавлен в шаблоны.
+2. SeenDB: колонка added_at + TTL 30 дней для ключей раздач/скидок (кроме __sched).
+3. GamerPower: парсинг worth и end_date; сортировка сборок по worth.
+4. is_free_weekend реально выбирает CTA_WEEKEND_TEXT.
+5. Хэштеги платформ (#EpicGames, #Steam, #GOG, #itchio, #PSPlus, #GamerPower, #VKPlay).
+6. Опросы ВК и для сборок раздач.
+7. Логирование в bot.log с ротацией (1 МБ).
+8. clean_summary: очистка HTML/URL в summary.
+9. download_image: блокировка приватных IP/локальных хостов.
+10. Троттлинг VK API (~3 запроса/сек).
+11. Steam 100% скидки / free weekend больше не отбрасываются (FREE deal).
+12. Сохранение обложек в static/covers/{post_id}.jpg + колонки cover_file/discount.
+13. CLI --backfill-covers для старых постов.
 """
 
 import os
@@ -81,9 +41,26 @@ from email.utils import parsedate_to_datetime, format_datetime
 from datetime import datetime, timezone, timedelta, date
 from zoneinfo import ZoneInfo
 
-# ============================ НАСТРОЙКИ ============================
+# ============================ ЛОГИРОВАНИЕ ============================
 
-# --- ШАБЛОНЫ ПОСТОВ (можете менять текст и эмодзи) ---
+LOG_FILE = os.environ.get("BOT_LOG_FILE", "bot.log")
+LOG_MAX_BYTES = 1024 * 1024
+
+
+def log(*args, **kwargs):
+    sep = kwargs.get("sep", " ")
+    text = sep.join(str(a) for a in args)
+    print(text)
+    try:
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_MAX_BYTES:
+            os.replace(LOG_FILE, LOG_FILE + ".1")
+        with open(LOG_FILE, "a", encoding="utf-8") as _f:
+            _f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+    except Exception:
+        pass
+
+
+# ============================ НАСТРОЙКИ ============================
 
 TEMPLATE_DEAL = """🔥 СКИДКА | {rubric}
 
@@ -92,20 +69,20 @@ TEMPLATE_DEAL = """🔥 СКИДКА | {rubric}
 {lowest_badge}💰 <b>Цены:</b>
 {prices}
 
-{rating_block}🔗 <b>Ссылка:</b> {link}
+{rating_block}{deadline_block}🔗 <b>Ссылка:</b> {link}
 
 {cta}
 
-#скидка #игры"""
+#скидка #игры {hashtags}"""
 
 TEMPLATE_GIVEAWAY_SINGLE = """Новая раздача в {rubric}
 
 <b>{title}</b> — {summary}
-{link}
+{link}{deadline_block}
 
 {cta}
 
-#раздача #халява"""
+#раздача #халява {hashtags}"""
 
 TEMPLATE_GIVEAWAY_MULTI = """🎁 Новые раздачи | {rubric} ({count})
 
@@ -113,11 +90,11 @@ TEMPLATE_GIVEAWAY_MULTI = """🎁 Новые раздачи | {rubric} ({count})
 
 {cta}
 
-#раздача #халява"""
+#раздача #халява {hashtags}"""
 
 TEMPLATE_GIVEAWAY_ITEM = """<b>{title}</b>
 {summary}
-{link}"""
+{link}{deadline}"""
 
 TEMPLATE_MYSTERY = """{emoji} ТАЙНАЯ РАЗДАЧА | {rubric}
 
@@ -128,8 +105,6 @@ TEMPLATE_MYSTERY = """{emoji} ТАЙНАЯ РАЗДАЧА | {rubric}
 {link}
 
 #тайнаяраздача #халява"""
-
-# --- Остальные настройки ---
 
 VK_API_VERSION = "5.199"
 UA = "Mozilla/5.0 (VK Giveaways Bot)"
@@ -155,14 +130,15 @@ AMAZON_WEEKDAY = 6
 MAX_POSTS_PER_RUN = 1
 POST_DELAY_SECONDS = 0
 ONLY_FRESH_DAYS = 14
+SEEN_TTL_DAYS = 30
 
 DB_FILE = "bot.db"
 HEALTH_FILE = "health.json"
 RATINGS_FILE = "ratings_cache.json"
 RSS_FILE = "feed.xml"
+COVERS_DIR = os.environ.get("COVERS_DIR", "static/covers")
 RATING_TTL_DAYS = 7
 
-# v5.16.5: перевод на русский
 ENABLE_RU_TRANSLATION = os.environ.get("ENABLE_RU_TRANSLATION", "1") not in ("0", "false", "False")
 TRANSLATE_TITLES = os.environ.get("TRANSLATE_TITLES", "0") in ("1", "true", "True", "yes")
 TRANSLATE_CACHE_FILE = "translate_cache.json"
@@ -212,7 +188,7 @@ STEAM_MIN_RATING = 70
 STEAM_EXTRA_MIN_DISCOUNT = 70
 STEAM_MAX_EXTRA_PER_RUN = 1
 
-BLOCK_WORDS = list()
+BLOCK_WORDS = ["nsfw", "adult", "18+", "asset", "template"]
 
 RUBRIC_FILTERS = {
     "Халява (RU)": ["раздача", "раздают", "бесплатно забрать", "халява"],
@@ -239,7 +215,26 @@ EMOJI = {
     "VK Play": "🟦",
 }
 
+HASHTAGS = {
+    "Epic Games Store": "#EpicGames",
+    "Steam": "#Steam",
+    "GOG": "#GOG",
+    "Humble": "#HumbleBundle",
+    "itch.io": "#itchio",
+    "GamerPower": "#GamerPower",
+    "Amazon Prime Gaming": "#PrimeGaming",
+    "Халява (RU)": "#Халява",
+    "PS Plus": "#PSPlus",
+    "Скидки Steam": "#Steam",
+    "Скидки Steam (DLC)": "#Steam",
+    "VK Play": "#VKPlay",
+}
+
 CURRENCY_SYMBOL = {"RUB": "₽", "KZT": "₸", "USD": "$", "EUR": "€"}
+
+
+def rubric_hashtag(rubric: str) -> str:
+    return HASHTAGS.get(rubric, "#игры")
 
 
 # ============================ БАЗА ДАННЫХ (SQLite) ============================
@@ -248,7 +243,9 @@ class SeenDB:
     def __init__(self, db_path=DB_FILE):
         self.db_path = db_path
         self.conn = sqlite3.connect(db_path)
-        self.conn.execute("CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY)")
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY, added_at TEXT)"
+        )
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS published_posts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -256,6 +253,8 @@ class SeenDB:
                 text TEXT,
                 link TEXT,
                 image_url TEXT,
+                cover_file TEXT,
+                discount TEXT,
                 published_at DATETIME
             )
         """)
@@ -270,8 +269,32 @@ class SeenDB:
         self.conn.commit()
 
         if db_path != ":memory:":
+            self._ensure_columns()
             self._migrate_from_json()
             self._cleanup()
+
+    def _ensure_columns(self):
+        try:
+            cur = self.conn.cursor()
+            cur.execute("PRAGMA table_info(seen)")
+            cols = {r[1] for r in cur.fetchall()}
+            if "added_at" not in cols:
+                self.conn.execute("ALTER TABLE seen ADD COLUMN added_at TEXT")
+
+            cur.execute("PRAGMA table_info(published_posts)")
+            pcols = {r[1] for r in cur.fetchall()}
+            if "cover_file" not in pcols:
+                self.conn.execute("ALTER TABLE published_posts ADD COLUMN cover_file TEXT")
+            if "discount" not in pcols:
+                self.conn.execute("ALTER TABLE published_posts ADD COLUMN discount TEXT")
+
+            self.conn.execute(
+                "UPDATE seen SET added_at = ? WHERE added_at IS NULL",
+                (datetime.now(timezone.utc).isoformat(),),
+            )
+            self.conn.commit()
+        except Exception as e:
+            log(f"[warn] _ensure_columns: {e}")
 
     def _migrate_from_json(self):
         if os.path.exists("seen.json"):
@@ -279,25 +302,42 @@ class SeenDB:
                 with open("seen.json", encoding="utf-8") as f:
                     keys = json.load(f)
                     if keys:
+                        now_iso = datetime.now(timezone.utc).isoformat()
                         self.conn.executemany(
-                            "INSERT OR IGNORE INTO seen (key) VALUES (?)",
-                            [(k,) for k in keys],
+                            "INSERT OR IGNORE INTO seen (key, added_at) VALUES (?, ?)",
+                            [(k, now_iso) for k in keys],
                         )
                         self.conn.commit()
                 os.replace("seen.json", "seen.json.migrated")
-                print("[info] База seen.json успешно перенесена в bot.db")
+                log("[info] База seen.json успешно перенесена в bot.db")
             except Exception as e:
-                print(f"[warn] Ошибка миграции seen.json: {e}")
+                log(f"[warn] Ошибка миграции seen.json: {e}")
 
     def _cleanup(self):
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%d")
+        now = datetime.now(timezone.utc)
+        cutoff_day = (now - timedelta(days=7)).strftime("%Y-%m-%d")
+
         self.conn.execute(
             "DELETE FROM seen WHERE key LIKE '__sched:%' AND key < ?",
-            (f"__sched:{cutoff}",),
+            (f"__sched:{cutoff_day}",),
         )
         self.conn.execute(
             "DELETE FROM seen WHERE key LIKE '__sched:digest:%' AND key < ?",
-            (f"__sched:digest:{cutoff}",),
+            (f"__sched:digest:{cutoff_day}",),
+        )
+
+        self.conn.execute(
+            "UPDATE seen SET added_at = ? WHERE added_at IS NULL",
+            (now.isoformat(),),
+        )
+        ttl_cutoff = (now - timedelta(days=SEEN_TTL_DAYS)).isoformat()
+        self.conn.execute(
+            "DELETE FROM seen WHERE added_at IS NOT NULL AND added_at < ? AND ("
+            "key LIKE 'giveaway_title:%' OR key LIKE 'gamerpower:%' "
+            "OR key LIKE 'vkplay:%' OR key LIKE 'epic-mystery:%' "
+            "OR key LIKE 'steam:%' OR key LIKE 'steam_extra:%' "
+            "OR key LIKE 'http%')",
+            (ttl_cutoff,),
         )
         self.conn.commit()
 
@@ -307,7 +347,10 @@ class SeenDB:
         return cursor.fetchone() is not None
 
     def add(self, key):
-        self.conn.execute("INSERT OR IGNORE INTO seen (key) VALUES (?)", (key,))
+        self.conn.execute(
+            "INSERT OR IGNORE INTO seen (key, added_at) VALUES (?, ?)",
+            (key, datetime.now(timezone.utc).isoformat()),
+        )
         self.conn.commit()
 
     def __len__(self):
@@ -315,11 +358,13 @@ class SeenDB:
         cursor.execute("SELECT COUNT(*) FROM seen")
         return cursor.fetchone()[0]
 
-    def log_post(self, title: str, text: str, link: str, image_url: str):
+    def log_post(self, title, text, link, image_url, cover_file="", discount=""):
         now_utc = datetime.now(timezone.utc).isoformat()
         self.conn.execute(
-            "INSERT INTO published_posts (title, text, link, image_url, published_at) VALUES (?, ?, ?, ?, ?)",
-            (title, text, link, image_url, now_utc),
+            "INSERT INTO published_posts "
+            "(title, text, link, image_url, cover_file, discount, published_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (title, text, link, image_url, cover_file, discount, now_utc),
         )
         self.conn.commit()
         self.conn.execute(
@@ -337,7 +382,7 @@ class SeenDB:
         )
         return cursor.fetchall()
 
-    def get_min_price(self, appid: str, currency: str):
+    def get_min_price(self, appid, currency):
         cursor = self.conn.cursor()
         cursor.execute(
             "SELECT min_price_cents FROM price_history WHERE appid = ? AND currency = ?",
@@ -346,7 +391,7 @@ class SeenDB:
         row = cursor.fetchone()
         return row[0] if row else None
 
-    def update_min_price(self, appid: str, price_cents: int, currency: str):
+    def update_min_price(self, appid, price_cents, currency):
         self.conn.execute(
             """
             INSERT INTO price_history (appid, min_price_cents, currency, last_updated)
@@ -362,7 +407,7 @@ class SeenDB:
 
 # ============================ HTTP ============================
 
-def http_get(url: str, timeout: int = 25, headers: dict = None) -> bytes:
+def http_get(url, timeout=25, headers=None):
     hdrs = {"User-Agent": UA}
     if headers:
         hdrs.update(headers)
@@ -371,7 +416,7 @@ def http_get(url: str, timeout: int = 25, headers: dict = None) -> bytes:
         return r.read()
 
 
-def resolve_redirect(url: str) -> str:
+def resolve_redirect(url):
     try:
         req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": STEAM_UA})
         with urllib.request.urlopen(req, timeout=10) as r:
@@ -380,7 +425,7 @@ def resolve_redirect(url: str) -> str:
         return url
 
 
-def check_url_alive(url: str) -> bool:
+def check_url_alive(url):
     if not url:
         return True
     try:
@@ -392,23 +437,23 @@ def check_url_alive(url: str) -> bool:
             return r.status < 400
     except urllib.error.HTTPError as e:
         if e.code in (404, 410):
-            print(f"[warn] ссылка мертва (HTTP {e.code}): {url[:80]}")
+            log(f"[warn] ссылка мертва (HTTP {e.code}): {url[:80]}")
             return False
         return True
     except Exception:
         return True
 
 
-def shorten_url(url: str, token: str) -> str:
+def shorten_url(url, token):
     if not url or not url.startswith("http"):
         return url
     try:
         resp = vk_api("utils.getShortLink", token, url=url)
         if "short_url" in resp:
-            print(f"[ok] ссылка сокращена через ВК: {resp['short_url']}")
+            log(f"[ok] ссылка сокращена через ВК: {resp['short_url']}")
             return resp["short_url"]
     except Exception as e:
-        print(f"[warn] ВК не сократил ссылку: {e}")
+        log(f"[warn] ВК не сократил ссылку: {e}")
 
     try:
         req = urllib.request.Request(
@@ -418,17 +463,17 @@ def shorten_url(url: str, token: str) -> str:
         with urllib.request.urlopen(req, timeout=10) as r:
             short = r.read().decode("utf-8").strip()
             if short.startswith("http"):
-                print(f"[ok] ссылка сокращена через is.gd: {short}")
+                log(f"[ok] ссылка сокращена через is.gd: {short}")
                 return short
     except Exception as e:
-        print(f"[warn] is.gd не сократил ссылку: {e}")
+        log(f"[warn] is.gd не сократил ссылку: {e}")
 
     return url
 
 
 # ============================ Отложка ============================
 
-def get_publish_slot(rubric: str):
+def get_publish_slot(rubric):
     tz = ZoneInfo(SCHEDULE_TZ)
     now = datetime.now(tz)
 
@@ -452,11 +497,11 @@ def get_publish_slot(rubric: str):
 
 # ============================ RSS / Atom ============================
 
-def _local(tag: str) -> str:
+def _local(tag):
     return tag.rsplit("}", 1)[-1].lower()
 
 
-def _child(el, name: str):
+def _child(el, name):
     name = name.lower()
     for c in el:
         if _local(c.tag) == name:
@@ -464,12 +509,22 @@ def _child(el, name: str):
     return None
 
 
-def _text(el, name: str) -> str:
+def _text(el, name):
     c = _child(el, name)
     return (c.text or "").strip() if c is not None else ""
 
 
-def parse_feed(xml_bytes: bytes):
+def clean_summary(text):
+    if not text:
+        return ""
+    t = html.unescape(str(text))
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = re.sub(r"https?://\S+", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def parse_feed(xml_bytes):
     root = ET.fromstring(xml_bytes)
     entries = [el for el in root.iter() if _local(el.tag) in ("item", "entry")]
     items = list()
@@ -498,8 +553,7 @@ def parse_feed(xml_bytes: bytes):
                 except Exception:
                     pass
 
-        summary = html.unescape(re.sub(r"<[^>]+>", " ", desc or "")).strip()
-        summary = re.sub(r"\s+", " ", summary)[:400]
+        summary = clean_summary(desc)[:400]
 
         items.append({
             "title": title,
@@ -510,14 +564,14 @@ def parse_feed(xml_bytes: bytes):
     return items
 
 
-def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
+def fetch_feed(url, attempts=2, timeout=40):
     for n in range(1, attempts + 1):
         try:
             items = parse_feed(http_get(url, timeout=timeout))
-            print(f"[ok] лента: {url} — записей: {len(items)}")
+            log(f"[ok] лента: {url} — записей: {len(items)}")
             return items
         except Exception as e:
-            print(f"[warn] лента недоступна (попытка {n}/{attempts}): {url} — {e}")
+            log(f"[warn] лента недоступна (попытка {n}/{attempts}): {url} — {e}")
             if n < attempts:
                 time.sleep(3)
     return list()
@@ -525,8 +579,20 @@ def fetch_feed(url: str, attempts: int = 2, timeout: int = 40):
 
 # ============================ GamerPower API ============================
 
+def _parse_worth(raw):
+    if not raw:
+        return 0.0
+    m = re.search(r"(\d+(?:[.,]\d+)?)", str(raw))
+    if not m:
+        return 0.0
+    try:
+        return float(m.group(1).replace(",", "."))
+    except Exception:
+        return 0.0
+
+
 def fetch_gamerpower():
-    """v5.16.4: валидные платформы + стабильные ключи + чистые заголовки."""
+    """v5.17.0: worth/end_date + стабильные ключи + чистые заголовки."""
     platforms = ["pc", "steam", "epic-games-store", "ubisoft", "gog", "itch.io"]
     all_items = {}
 
@@ -535,7 +601,7 @@ def fetch_gamerpower():
         try:
             data = json.loads(http_get(url, timeout=30).decode("utf-8", "ignore"))
             if not isinstance(data, list):
-                print(f"[warn] GamerPower ({platform}): ответ не список")
+                log(f"[warn] GamerPower ({platform}): ответ не список")
                 continue
             for it in data:
                 if not isinstance(it, dict):
@@ -571,21 +637,23 @@ def fetch_gamerpower():
                     "key": stable_key,
                     "title": title,
                     "link": it.get("open_giveaway_url", ""),
-                    "summary": (it.get("description") or "")[:300],
+                    "summary": clean_summary(it.get("description") or "")[:300],
                     "published": pub,
                     "image_url": it.get("image", ""),
+                    "worth": _parse_worth(it.get("worth")),
+                    "end_date": it.get("end_date"),
                 }
         except Exception as e:
-            print(f"[warn] GamerPower ({platform}) недоступен: {e}")
+            log(f"[warn] GamerPower ({platform}) недоступен: {e}")
 
     items = list(all_items.values())
-    print(f"[ok] GamerPower — уникальных записей: {len(items)}")
+    log(f"[ok] GamerPower — уникальных записей: {len(items)}")
     return items
 
 
 # ============================ VK Play API ============================
 
-def fetch_vkplay_deals(seen: SeenDB):
+def fetch_vkplay_deals(seen):
     """v5.16.2: HTML-фолбэк первым, затем JSON-эндпоинты."""
     results = []
 
@@ -612,7 +680,7 @@ def fetch_vkplay_deals(seen: SeenDB):
                 try:
                     data = json.loads(raw)
                 except Exception:
-                    print(f"[warn] VK Play ({url}): не JSON")
+                    log(f"[warn] VK Play ({url}): не JSON")
                     continue
                 if isinstance(data, dict):
                     items = (
@@ -695,18 +763,18 @@ def fetch_vkplay_deals(seen: SeenDB):
                     "key": key,
                 })
         except Exception as e:
-            print(f"[warn] VK Play ({url}) не отдал данные: {e}")
+            log(f"[warn] VK Play ({url}) не отдал данные: {e}")
 
     if results:
-        print(f"[ok] VK Play — записей: {len(results)}")
+        log(f"[ok] VK Play — записей: {len(results)}")
     else:
-        print("[info] VK Play — ничего не найдено (API мог быть недоступен)")
+        log("[info] VK Play — ничего не найдено (API мог быть недоступен)")
     return results
 
 
 # ============================ RSS Генератор ============================
 
-def generate_rss(db: SeenDB):
+def generate_rss(db):
     posts = db.get_recent_posts(20)
     rss_items = []
 
@@ -752,14 +820,14 @@ def generate_rss(db: SeenDB):
     try:
         with open(RSS_FILE, "w", encoding="utf-8") as f:
             f.write(rss_content)
-        print(f"[ok] RSS-лента обновлена: {RSS_FILE}")
+        log(f"[ok] RSS-лента обновлена: {RSS_FILE}")
     except Exception as e:
-        print(f"[warn] Не удалось сохранить {RSS_FILE}: {e}")
+        log(f"[warn] Не удалось сохранить {RSS_FILE}: {e}")
 
 
 # ============================ Кэш рейтингов ============================
 
-def load_ratings_cache() -> dict:
+def load_ratings_cache():
     if os.path.exists(RATINGS_FILE):
         try:
             with open(RATINGS_FILE, encoding="utf-8") as f:
@@ -769,23 +837,23 @@ def load_ratings_cache() -> dict:
     return {}
 
 
-def save_ratings_cache(cache: dict):
+def save_ratings_cache(cache):
     try:
         tmp = RATINGS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cache, f, ensure_ascii=False, indent=2)
         os.replace(tmp, RATINGS_FILE)
     except Exception as e:
-        print(f"[warn] {RATINGS_FILE} не сохранён: {e}")
+        log(f"[warn] {RATINGS_FILE} не сохранён: {e}")
 
 
-# ============================ Перевод на русский (v5.16.5) ============================
+# ============================ Перевод на русский ============================
 
 CYRILLIC_RE = re.compile(r'[а-яёА-ЯЁ]')
 LETTERS_RE = re.compile(r'[A-Za-zА-Яа-яЁё]')
 
 
-def load_translate_cache() -> dict:
+def load_translate_cache():
     if os.path.exists(TRANSLATE_CACHE_FILE):
         try:
             with open(TRANSLATE_CACHE_FILE, encoding="utf-8") as f:
@@ -795,17 +863,17 @@ def load_translate_cache() -> dict:
     return {}
 
 
-def save_translate_cache(cache: dict):
+def save_translate_cache(cache):
     try:
         tmp = TRANSLATE_CACHE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cache, f, ensure_ascii=False, indent=2)
         os.replace(tmp, TRANSLATE_CACHE_FILE)
     except Exception as e:
-        print(f"[warn] {TRANSLATE_CACHE_FILE} не сохранён: {e}")
+        log(f"[warn] {TRANSLATE_CACHE_FILE} не сохранён: {e}")
 
 
-def _is_mostly_russian(text: str) -> bool:
+def _is_mostly_russian(text):
     if not text:
         return True
     cyr = len(CYRILLIC_RE.findall(text))
@@ -815,7 +883,7 @@ def _is_mostly_russian(text: str) -> bool:
     return (cyr / letters) >= 0.3
 
 
-def _translate_google(text: str) -> str:
+def _translate_google(text):
     try:
         q = urllib.parse.quote(text)
         url = ("https://translate.googleapis.com/translate_a/single"
@@ -831,7 +899,7 @@ def _translate_google(text: str) -> str:
         return ""
 
 
-def _translate_mymemory(text: str) -> str:
+def _translate_mymemory(text):
     try:
         url = ("https://api.mymemory.translated.net/get?q="
                f"{urllib.parse.quote(text[:450])}&langpair=en|ru")
@@ -845,7 +913,7 @@ def _translate_mymemory(text: str) -> str:
     return ""
 
 
-def translate_to_ru(text: str, cache: dict) -> str:
+def translate_to_ru(text, cache):
     if not ENABLE_RU_TRANSLATION or not text or _is_mostly_russian(text):
         return text
     text = text.strip()
@@ -864,7 +932,7 @@ def translate_to_ru(text: str, cache: dict) -> str:
     return text
 
 
-def _clean_english_title(title: str) -> str:
+def _clean_english_title(title):
     t = (title or "").strip()
     t = re.sub(
         r'^(?:Epic Games Store|Epic Games|Steam|GOG|Humble)\s*\([^)]*\)\s*[-\u2013\u2014]\s*',
@@ -881,7 +949,7 @@ def _clean_english_title(title: str) -> str:
     return t or title
 
 
-def localize_item(it: dict, cache: dict) -> dict:
+def localize_item(it, cache):
     title = _clean_english_title(it.get("title", ""))
     if TRANSLATE_TITLES:
         title = translate_to_ru(title, cache)
@@ -891,7 +959,7 @@ def localize_item(it: dict, cache: dict) -> dict:
     return it
 
 
-def localize_deal(deal: dict, cache: dict) -> dict:
+def localize_deal(deal, cache):
     if TRANSLATE_TITLES:
         deal["title"] = translate_to_ru(_clean_english_title(deal.get("title", "")), cache)
     return deal
@@ -899,7 +967,7 @@ def localize_deal(deal: dict, cache: dict) -> dict:
 
 # ============================ Скидки Steam ============================
 
-def fmt_price(cents: int, currency: str) -> str:
+def fmt_price(cents, currency):
     sym = CURRENCY_SYMBOL.get(currency, currency)
     value = cents / 100
     if value == int(value):
@@ -909,11 +977,11 @@ def fmt_price(cents: int, currency: str) -> str:
     return f"{text} {sym}"
 
 
-def steam_header_url(appid) -> str:
+def steam_header_url(appid):
     return f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/capsule_616x353.jpg"
 
 
-def rating_desc_ru(pct: int) -> str:
+def rating_desc_ru(pct):
     if pct >= 95: return "Крайне положительные"
     if pct >= 80: return "Очень положительные"
     if pct >= 70: return "В основном положительные"
@@ -927,7 +995,7 @@ REVIEW_TOOLTIP_RE = re.compile(
     r'([\d,\s\u00a0\u202f]+?) user reviews', re.I)
 
 
-def _parse_rating_from_page(page: str):
+def _parse_rating_from_page(page):
     m = REVIEW_TOOLTIP_RE.search(page)
     if not m:
         return None
@@ -936,7 +1004,7 @@ def _parse_rating_from_page(page: str):
     return pct, rating_desc_ru(pct), total
 
 
-def _fetch_steam_rating_uncached(appid) -> tuple:
+def _fetch_steam_rating_uncached(appid):
     hdrs = {"User-Agent": STEAM_UA,
             "Accept": "application/json, text/html;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9,ru;q=0.8"}
@@ -1018,11 +1086,11 @@ def _fetch_steam_rating_uncached(appid) -> tuple:
     except Exception as e:
         last_err = f"steamspy: {e}"
 
-    print(f"[warn] отзывы не получены для {appid}: {last_err}")
+    log(f"[warn] отзывы не получены для {appid}: {last_err}")
     return None, "", 0
 
 
-def fetch_steam_rating(appid, cache: dict) -> tuple:
+def fetch_steam_rating(appid, cache):
     now = datetime.now(timezone.utc)
     if str(appid) in cache:
         cached = cache[str(appid)]
@@ -1047,7 +1115,7 @@ def fetch_steam_rating(appid, cache: dict) -> tuple:
     return pct, desc, total
 
 
-def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cache: dict = None):
+def fetch_steam_deals(regions, min_discount, limit, seen, cache=None):
     url_tpl = "https://store.steampowered.com/api/featuredcategories?cc={}&l=russian"
 
     def fetch_region(label, cc, cur):
@@ -1058,7 +1126,7 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
             )
             return label, cur, data
         except Exception as e:
-            print(f"[warn] Steam specials ({cc}) недоступны: {e}")
+            log(f"[warn] Steam specials ({cc}) недоступны: {e}")
             return label, cur, None
 
     games = dict()
@@ -1071,8 +1139,8 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
             items = ((data.get("specials") or dict()).get("items")) or list()
             qualifying = [i for i in items if i.get("discounted")
                           and (i.get("discount_percent") or 0) >= min_discount]
-            print(f"[info] specials ({label}): всего {len(items)}, "
-                  f"со скидкой ≥{min_discount}%: {len(qualifying)}")
+            log(f"[info] specials ({label}): всего {len(items)}, "
+                f"со скидкой ≥{min_discount}%: {len(qualifying)}")
             for it in items:
                 pct = it.get("discount_percent") or 0
                 if not it.get("discounted") or pct < min_discount:
@@ -1080,10 +1148,28 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
                 orig = it.get("original_price") or 0
                 final = it.get("final_price") or 0
                 appid = it.get("id")
+
                 if final <= 0:
-                    print(f"[skip] {it.get('name', appid)}: final=0 "
-                          f"(уже бесплатна — к скидкам не относится)")
+                    if orig > 0:
+                        pct = max(pct, 100)
+                        g = games.setdefault(appid, {
+                            "title": it.get("name", ""),
+                            "discount": dict(),
+                            "pct_max": 0,
+                            "final_price_cents": None,
+                            "currency": None,
+                        })
+                        g["discount"][label] = (
+                            f"{fmt_price(orig, it.get('currency', cur))} → Бесплатно (100%)"
+                        )
+                        g["pct_max"] = max(g["pct_max"], 100)
+                        if label == "Россия":
+                            g["final_price_cents"] = 0
+                            g["currency"] = "RUB"
+                    else:
+                        log(f"[skip] {it.get('name', appid)}: final=0 orig=0 (постоянно бесплатна)")
                     continue
+
                 g = games.setdefault(appid, {
                     "title": it.get("name", ""),
                     "discount": dict(),
@@ -1114,8 +1200,8 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
         min_required_discount = 70
         if rating_pct is not None:
             if rating_pct < STEAM_MIN_RATING:
-                print(f"[skip] {g['title']}: рейтинг {rating_pct}% — "
-                      f"ниже порога {STEAM_MIN_RATING}%")
+                log(f"[skip] {g['title']}: рейтинг {rating_pct}% — "
+                    f"ниже порога {STEAM_MIN_RATING}%")
                 continue
             if rating_pct >= 90:
                 min_required_discount = 50
@@ -1123,19 +1209,19 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
                 min_required_discount = 60
 
         if g["pct_max"] < min_required_discount:
-            print(f"[skip] {g['title']}: скидка {g['pct_max']}% ниже планки "
-                  f"{min_required_discount}% для рейтинга {rating_pct}%")
+            log(f"[skip] {g['title']}: скидка {g['pct_max']}% ниже планки "
+                f"{min_required_discount}% для рейтинга {rating_pct}%")
             continue
 
         if rating_pct is None:
-            print(f"[info] {g['title']}: рейтинг не получен — публикую без проверки (скидка {g['pct_max']}%)")
+            log(f"[info] {g['title']}: рейтинг не получен — публикую без проверки (скидка {g['pct_max']}%)")
 
         is_lowest = False
         if g.get("final_price_cents") and g.get("currency"):
             old_min = seen.get_min_price(appid, g["currency"])
             if old_min is not None and g["final_price_cents"] <= old_min:
                 is_lowest = True
-                print(f"[info] {g['title']}: ИСТОРИЧЕСКИЙ МИНИМУМ! ({g['final_price_cents']} <= {old_min})")
+                log(f"[info] {g['title']}: ИСТОРИЧЕСКИЙ МИНИМУМ! ({g['final_price_cents']} <= {old_min})")
             seen.update_min_price(appid, g["final_price_cents"], g["currency"])
 
         out.append({
@@ -1151,7 +1237,7 @@ def fetch_steam_deals(regions, min_discount: int, limit: int, seen: SeenDB, cach
     out.sort(key=lambda d: d["pct"], reverse=True)
     out = out[:limit]
     if out:
-        print(f"[ok] Steam скидок к публикации: {len(out)}")
+        log(f"[ok] Steam скидок к публикации: {len(out)}")
     return out
 
 
@@ -1167,7 +1253,7 @@ DLC_PATTERN = re.compile(
 )
 
 
-def fetch_steam_extra_deals(seen: SeenDB):
+def fetch_steam_extra_deals(seen):
     results = []
     for cat_name, cat_id in [("DLC", "21"), ("Издание", "996")]:
         url = f"https://store.steampowered.com/search/results/?query&start=0&count=10&specials=1&category1={cat_id}&infinite=1"
@@ -1204,7 +1290,7 @@ def fetch_steam_extra_deals(seen: SeenDB):
                     "key": key,
                 })
         except Exception as e:
-            print(f"[warn] Steam {cat_name} недоступны: {e}")
+            log(f"[warn] Steam {cat_name} недоступны: {e}")
 
     results.sort(key=lambda x: x["pct"], reverse=True)
     return results[:STEAM_MAX_EXTRA_PER_RUN]
@@ -1218,7 +1304,7 @@ OG_IMAGE_RE2 = re.compile(
     r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', re.I)
 
 
-def fetch_page_image(page_url: str) -> str:
+def fetch_page_image(page_url):
     try:
         page = http_get(page_url, timeout=20,
                         headers={"User-Agent": STEAM_UA,
@@ -1226,11 +1312,11 @@ def fetch_page_image(page_url: str) -> str:
                         ).decode("utf-8", "ignore")
         m = OG_IMAGE_RE.search(page) or OG_IMAGE_RE2.search(page)
         if m:
-            print(f"[ok] og:image найден: {m.group(1)[:90]}")
+            log(f"[ok] og:image найден: {m.group(1)[:90]}")
             return m.group(1)
-        print("[warn] og:image на странице не найден — пост выйдет без картинки")
+        log("[warn] og:image на странице не найден — пост выйдет без картинки")
     except Exception as e:
-        print(f"[warn] страница раздачи недоступна: {e}")
+        log(f"[warn] страница раздачи недоступна: {e}")
     return ""
 
 
@@ -1256,14 +1342,14 @@ STORE_DOMAINS = (
 )
 
 
-def find_store_links(article_url: str) -> list:
+def find_store_links(article_url):
     try:
         page = http_get(article_url, timeout=20,
                         headers={"User-Agent": STEAM_UA,
                                  "Referer": "https://www.google.com/"}
                         ).decode("utf-8", "ignore")
     except Exception as e:
-        print(f"[warn] статья не открылась: {e}")
+        log(f"[warn] статья не открылась: {e}")
         return []
 
     links = []
@@ -1276,21 +1362,20 @@ def find_store_links(article_url: str) -> list:
     return links
 
 
-def to_jpeg(data: bytes) -> bytes:
+def to_jpeg(data):
     try:
         from PIL import Image
         im = Image.open(io.BytesIO(data)).convert("RGB")
         buf = io.BytesIO()
         im.save(buf, "JPEG", quality=90)
-        print(f"[ok] картинка конвертирована в JPEG ({len(buf.getvalue())} байт)")
+        log(f"[ok] картинка конвертирована в JPEG ({len(buf.getvalue())} байт)")
         return buf.getvalue()
     except Exception as e:
-        print(f"[warn] конвертация в JPEG не удалась: {e}")
+        log(f"[warn] конвертация в JPEG не удалась: {e}")
         return b""
 
 
-def make_placeholder_image(title: str, discount_text: str = "") -> bytes:
-    """v5.16.7: брендированная картинка-заглушка, если обложка не скачалась."""
+def make_placeholder_image(title, discount_text=""):
     try:
         from PIL import Image, ImageDraw, ImageFont
 
@@ -1318,7 +1403,7 @@ def make_placeholder_image(title: str, discount_text: str = "") -> bytes:
             text = text[:24].rstrip() + "..."
 
         bbox = draw.textbbox((0, 0), text, font=font_center)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        tw = bbox[2] - bbox[0]
         tx = (W - tw) // 2
         ty = 110
         draw.text((tx + 2, ty + 2), text, font=font_center, fill=(0, 0, 0, 140))
@@ -1327,14 +1412,14 @@ def make_placeholder_image(title: str, discount_text: str = "") -> bytes:
         buf = io.BytesIO()
         img.convert("RGB").save(buf, "JPEG", quality=90)
         base = buf.getvalue()
-        print("[ok] сгенерирована картинка-заглушка")
+        log("[ok] сгенерирована картинка-заглушка")
         return brand_image(base, title, discount_text)
     except Exception as e:
-        print(f"[warn] заглушка не сгенерирована: {e}")
+        log(f"[warn] заглушка не сгенерирована: {e}")
         return b""
 
 
-def brand_image(img_bytes: bytes, title: str, discount_text: str) -> bytes:
+def brand_image(img_bytes, title, discount_text):
     try:
         from PIL import Image, ImageDraw, ImageFont
         img = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
@@ -1391,14 +1476,40 @@ def brand_image(img_bytes: bytes, title: str, discount_text: str) -> bytes:
 
         out_buf = io.BytesIO()
         img.convert("RGB").save(out_buf, "JPEG", quality=90)
-        print("[ok] картинка забрендирована")
+        log("[ok] картинка забрендирована")
         return out_buf.getvalue()
     except Exception as e:
-        print(f"[warn] брендинг картинки не удался: {e}")
+        log(f"[warn] брендинг картинки не удался: {e}")
         return img_bytes
 
 
-def download_image(url: str, referer: str, attempts: int = 2) -> bytes:
+def _safe_image_url(url):
+    try:
+        p = urllib.parse.urlparse(url)
+        if p.scheme not in ("http", "https"):
+            return False
+        host = (p.hostname or "").lower()
+        if not host:
+            return False
+        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+            return False
+        ip_m = re.match(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$', host)
+        if ip_m:
+            a, b, c, d = map(int, ip_m.groups())
+            if a == 10 or a == 127 or (a == 169 and b == 254) \
+                    or (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def download_image(url, referer, attempts=2):
+    if not url:
+        return b""
+    if not _safe_image_url(url):
+        log(f"[warn] небезопасный URL картинки пропущен: {url[:80]}")
+        return b""
     for n in range(1, attempts + 1):
         try:
             data = http_get(url, headers={
@@ -1406,17 +1517,32 @@ def download_image(url: str, referer: str, attempts: int = 2) -> bytes:
                 "Referer": referer or "https://www.google.com/",
             })
             if len(data) < 2000:
-                print(f"[warn] картинка подозрительно мала ({len(data)} байт) — попытка {n}/{attempts}")
+                log(f"[warn] картинка подозрительно мала ({len(data)} байт) — попытка {n}/{attempts}")
             else:
                 return data
         except Exception as e:
-            print(f"[warn] картинка не скачалась (попытка {n}/{attempts}): {e}")
+            log(f"[warn] картинка не скачалась (попытка {n}/{attempts}): {e}")
         if n < attempts:
             time.sleep(3)
     return b""
 
 
-def build_multipart(field: str, filename: str, data: bytes):
+def save_cover(img_bytes, post_id):
+    if not img_bytes:
+        return ""
+    try:
+        os.makedirs(COVERS_DIR, exist_ok=True)
+        fname = f"{post_id}.jpg"
+        path = os.path.join(COVERS_DIR, fname)
+        with open(path, "wb") as f:
+            f.write(img_bytes)
+        return f"covers/{fname}"
+    except Exception as e:
+        log(f"[warn] обложка не сохранена: {e}")
+        return ""
+
+
+def build_multipart(field, filename, data):
     boundary = "vkbot" + str(time.time_ns())
     body = (
         f"--{boundary}\r\n"
@@ -1426,10 +1552,7 @@ def build_multipart(field: str, filename: str, data: bytes):
     return body, boundary
 
 
-def _upload_photo_via_messages(token: str, group_id: str, image: bytes) -> str:
-    """Загрузка фото через photos.getMessagesUploadServer + saveMessagesPhoto.
-    Работает с ключом сообщества (vk1.a.*), у которого есть право photos.
-    """
+def _upload_photo_via_messages(token, group_id, image):
     gid = int(group_id)
     resp = None
     last_err = None
@@ -1465,19 +1588,17 @@ def _upload_photo_via_messages(token: str, group_id: str, image: bytes) -> str:
     raise RuntimeError("saveMessagesPhoto вернул пустой список")
 
 
-def upload_photo(token: str, group_id: str, image: bytes, fallback_token: str = "") -> str:
-    """v5.16.6: загрузка фото в ВК с fallback на getMessagesUploadServer."""
+def upload_photo(token, group_id, image, fallback_token=""):
     tokens = []
     for t in (token, fallback_token):
         if t and t not in tokens and not t.startswith("vk2."):
             tokens.append(t)
 
     if not tokens:
-        print("[warn] нет подходящего токена для загрузки фото (нужен vk1.a.*)")
+        log("[warn] нет подходящего токена для загрузки фото (нужен vk1.a.*)")
         return ""
 
     for t in tokens:
-        # 1) Пробуем классический стеновой загрузчик (user-токен)
         try:
             resp = vk_api("photos.getWallUploadServer", t, group_id=int(group_id))
             body, boundary = build_multipart("photo", "cover.jpg", image)
@@ -1492,30 +1613,42 @@ def upload_photo(token: str, group_id: str, image: bytes, fallback_token: str = 
             if saved:
                 p = saved[0]
                 att = f"photo{p['owner_id']}_{p['id']}"
-                print(f"[ok] картинка загружена (wall): {att}")
+                log(f"[ok] картинка загружена (wall): {att}")
                 return att
-            print("[warn] saveWallPhoto вернул пустой список")
+            log("[warn] saveWallPhoto вернул пустой список")
         except Exception as e:
-            print(f"[warn] wall-загрузка не удалась (токен {t[:6]}...): {e}")
+            log(f"[warn] wall-загрузка не удалась (токен {t[:6]}...): {e}")
 
-        # 2) Fallback: messages upload server (работает с ключом сообщества)
         try:
             att = _upload_photo_via_messages(t, group_id, image)
-            print(f"[ok] картинка загружена (messages): {att}")
+            log(f"[ok] картинка загружена (messages): {att}")
             return att
         except Exception as e:
-            print(f"[warn] messages-загрузка не удалась (токен {t[:6]}...): {e}")
+            log(f"[warn] messages-загрузка не удалась (токен {t[:6]}...): {e}")
 
     return ""
 
 
 # ============================ VK API ============================
 
-def vk_api(method: str, token: str, max_attempts: int = 3, **params):
+_vk_last_call = 0.0
+
+
+def vk_api(method, token, max_attempts=3, **params):
+    global _vk_last_call
     params["access_token"] = token
     params["v"] = VK_API_VERSION
 
     for attempt in range(1, max_attempts + 1):
+        try:
+            now = time.time()
+            wait = 0.34 - (now - _vk_last_call)
+            if wait > 0:
+                time.sleep(wait)
+            _vk_last_call = time.time()
+        except Exception:
+            pass
+
         req = urllib.request.Request(
             "https://api.vk.com/method/" + method,
             data=urllib.parse.urlencode(params).encode(),
@@ -1529,24 +1662,24 @@ def vk_api(method: str, token: str, max_attempts: int = 3, **params):
                 err_code = err.get("error_code")
                 err_msg = err.get("error_msg", str(err))
                 if err_code in (6, 10) and attempt < max_attempts:
-                    print(f"[warn] VK API {method}: {err_msg} (код {err_code}) — повтор {attempt}/{max_attempts}")
+                    log(f"[warn] VK API {method}: {err_msg} (код {err_code}) — повтор {attempt}/{max_attempts}")
                     time.sleep(2 ** attempt)
                     continue
                 raise RuntimeError(err_msg)
             return resp["response"]
         except (urllib.error.URLError, TimeoutError) as e:
             if method == "wall.post" and "timed out" in str(e).lower():
-                print(f"[warn] VK API {method}: таймаут — пост мог выйти, повтор опасен")
+                log(f"[warn] VK API {method}: таймаут — пост мог выйти, повтор опасен")
                 raise
             if attempt < max_attempts:
-                print(f"[warn] VK API {method}: сбой сети ({e}) — повтор {attempt}/{max_attempts}")
+                log(f"[warn] VK API {method}: сбой сети ({e}) — повтор {attempt}/{max_attempts}")
                 time.sleep(2 ** attempt)
                 continue
             raise
     raise RuntimeError(f"VK API {method}: исчерпаны все попытки")
 
 
-def create_vk_poll(token: str, group_id: str, question: str, answers: list) -> str:
+def create_vk_poll(token, group_id, question, answers):
     try:
         answers_json = [{"text": a} for a in answers]
         resp = vk_api("polls.create", token,
@@ -1557,7 +1690,7 @@ def create_vk_poll(token: str, group_id: str, question: str, answers: list) -> s
         poll_id = resp["id"]
         return f"poll-{group_id}_{poll_id}"
     except Exception as e:
-        print(f"[warn] Не удалось создать опрос: {e}")
+        log(f"[warn] Не удалось создать опрос: {e}")
         return ""
 
 
@@ -1572,11 +1705,17 @@ MONTHS_RU = {
     "июн": 6, "июл": 7, "август": 8, "сентябр": 9,
     "октябр": 10, "ноябр": 11, "декабр": 12,
 }
+MONTHS_EN = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
 _MONTH_RE = re.compile(r'(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?', re.I)
 _ISO_RE = re.compile(r'(\d{4})-(\d{2})-(\d{2})')
+_EN_MONTH_RE1 = re.compile(r'\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?\b')
+_EN_MONTH_RE2 = re.compile(r'\b(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:,?\s*(\d{4}))?\b')
 
 
-def extract_deadline(text: str) -> str:
+def extract_deadline(text):
     if not text:
         return ""
     today = datetime.now(ZoneInfo(SCHEDULE_TZ)).date()
@@ -1612,11 +1751,46 @@ def extract_deadline(text: str) -> str:
                 continue
         candidates.append(dt)
 
+    for rx, month_group, day_group, year_group in (
+        (_EN_MONTH_RE1, 1, 2, 3),
+        (_EN_MONTH_RE2, 2, 1, 3),
+    ):
+        for m in rx.finditer(text):
+            stem = m.group(month_group).lower()[:3]
+            mon = MONTHS_EN.get(stem)
+            if not mon:
+                continue
+            d = int(m.group(day_group))
+            if not 1 <= d <= 31:
+                continue
+            year = int(m.group(year_group)) if m.group(year_group) else today.year
+            try:
+                dt = date(year, mon, d)
+            except ValueError:
+                continue
+            if dt < today and m.group(year_group) is None:
+                try:
+                    dt = date(today.year + 1, mon, d)
+                except ValueError:
+                    continue
+            candidates.append(dt)
+
     future = [d for d in candidates if today <= d <= today + timedelta(days=60)]
     if not future:
         return ""
     dt = min(future)
     return f"\u23F3 Успей до {dt.day} {MONTHS_GEN[dt.month - 1]}"
+
+
+def item_deadline(it):
+    if not isinstance(it, dict):
+        return ""
+    ed = it.get("end_date")
+    if ed and str(ed).strip().upper() not in ("N/A", "NONE", ""):
+        dl = extract_deadline(str(ed))
+        if dl:
+            return dl
+    return extract_deadline(f"{it.get('title', '')} {it.get('summary', '')}")
 
 
 PLATFORM_PREFIX_RE = re.compile(
@@ -1625,7 +1799,7 @@ PLATFORM_PREFIX_RE = re.compile(
     re.I)
 
 
-def clean_title(raw: str) -> str:
+def clean_title(raw):
     m = PLATFORM_PREFIX_RE.match(raw.strip())
     if not m:
         return raw
@@ -1647,17 +1821,17 @@ def clean_title(raw: str) -> str:
 
 # ============================ Пост ============================
 
-def is_free_weekend(item: dict) -> bool:
+def is_free_weekend(item):
     text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
     return any(m in text for m in FREE_WEEKEND_MARKERS)
 
 
-def is_epic_mystery(item: dict) -> bool:
+def is_epic_mystery(item):
     text = f"{item.get('title', '')} {item.get('summary', '')}".lower()
     return any(m in text for m in MYSTERY_MARKERS)
 
 
-def build_mystery_post(rubric: str, item: dict) -> str:
+def build_mystery_post(rubric, item):
     e = EMOJI.get(rubric, "\U0001F381")
     return TEMPLATE_MYSTERY.format(
         emoji=e, rubric=rubric, mystery_body=MYSTERY_BODY,
@@ -1665,8 +1839,7 @@ def build_mystery_post(rubric: str, item: dict) -> str:
     )
 
 
-def _format_item_links(it: dict) -> str:
-    """v5.16.3: основная ссылка отдельно, all_links — нумерованным списком 1..N."""
+def _format_item_links(it):
     main = (it.get("link") or "").strip()
     all_links = [u.strip() for u in (it.get("all_links") or []) if u and u.strip()]
 
@@ -1681,17 +1854,22 @@ def _format_item_links(it: dict) -> str:
     return "\n\n".join(parts)
 
 
-def build_giveaway_post(rubric: str, items: list) -> str:
+def build_giveaway_post(rubric, items):
     count = len(items)
-    cta = random.choice(CTA_TEXTS)
+    weekend = any(is_free_weekend(it) for it in items)
+    cta = CTA_WEEKEND_TEXT if weekend else random.choice(CTA_TEXTS)
+    hashtags = rubric_hashtag(rubric)
 
     if count == 1:
         it = items[0]
         title = clean_title(it['title'])
         summary = it['summary']
         link = _format_item_links(it)
+        dl = item_deadline(it)
+        deadline_block = f"\n{dl}" if dl else ""
         return TEMPLATE_GIVEAWAY_SINGLE.format(
-            rubric=rubric, title=title, summary=summary, link=link, cta=cta
+            rubric=rubric, title=title, summary=summary, link=link,
+            deadline_block=deadline_block, cta=cta, hashtags=hashtags
         )
     else:
         item_blocks = []
@@ -1699,17 +1877,20 @@ def build_giveaway_post(rubric: str, items: list) -> str:
             title = clean_title(it['title'])
             summary = it['summary']
             link = _format_item_links(it)
-            block = TEMPLATE_GIVEAWAY_ITEM.format(title=title, summary=summary, link=link)
+            dl = item_deadline(it)
+            deadline = f"\n{dl}" if dl else ""
+            block = TEMPLATE_GIVEAWAY_ITEM.format(
+                title=title, summary=summary, link=link, deadline=deadline
+            )
             item_blocks.append(block)
 
         items_text = "\n\n".join(item_blocks)
         return TEMPLATE_GIVEAWAY_MULTI.format(
-            count=count, rubric=rubric, items=items_text, cta=cta
+            count=count, rubric=rubric, items=items_text, cta=cta, hashtags=hashtags
         )
 
 
-def build_deal_post(rubric: str, deal: dict) -> str:
-    """v5.16.1: если рейтинга нет — строка отзывов скрывается."""
+def build_deal_post(rubric, deal):
     cta = random.choice(CTA_TEXTS)
     lowest_badge = (
         "🔥 <b>ИСТОРИЧЕСКИЙ МИНИМУМ!</b> 🔥\n"
@@ -1735,22 +1916,25 @@ def build_deal_post(rubric: str, deal: dict) -> str:
         if rating_str else ""
     )
 
+    dl = item_deadline(deal)
+    deadline_block = f"{dl}\n\n" if dl else ""
+    hashtags = rubric_hashtag(rubric)
+
     return TEMPLATE_DEAL.format(
         rubric=rubric, title=deal['title'], lowest_badge=lowest_badge,
         prices=prices, rating_block=rating_block,
-        link=deal['link'], cta=cta,
+        deadline_block=deadline_block,
+        link=deal['link'], cta=cta, hashtags=hashtags
     )
 
 
-def build_post(rubric: str, item: dict) -> str:
-    """v5.16.2: совместимая обёртка для тестов и старых вызовов."""
+def build_post(rubric, item):
     if "discount" in item or "pct" in item:
         return build_deal_post(rubric, item)
     return build_giveaway_post(rubric, [item])
 
 
-def vk_post(token: str, group_id: str, message: str, attachments: str = "",
-            publish_date: datetime = None):
+def vk_post(token, group_id, message, attachments="", publish_date=None):
     params = {
         "owner_id": -int(group_id),
         "from_group": 1,
@@ -1764,9 +1948,8 @@ def vk_post(token: str, group_id: str, message: str, attachments: str = "",
     return resp["post_id"]
 
 
-def publish(token: str, group_id: str, text: str, link: str = "",
-            photo_att: str = "", poll_att: str = "", publish_date: datetime = None,
-            user_token: str = "") -> tuple:
+def publish(token, group_id, text, link="", photo_att="", poll_att="",
+            publish_date=None, user_token=""):
     vk_text = text.replace("<b>", "").replace("</b>", "")
 
     attachments = []
@@ -1777,13 +1960,13 @@ def publish(token: str, group_id: str, text: str, link: str = "",
 
     att_str = ",".join(attachments)
 
-    def _try_post(use_token: str, attach: str) -> tuple:
+    def _try_post(use_token, attach):
         try:
             pid = vk_post(use_token, group_id, vk_text, attach, publish_date=publish_date)
             return pid, publish_date is not None
         except Exception as e:
             if publish_date is not None and "Method is not available" not in str(e):
-                print(f"[warn] ВК отклонил отложку ({e}) — публикую сразу!")
+                log(f"[warn] ВК отклонил отложку ({e}) — публикую сразу!")
                 pid = vk_post(use_token, group_id, vk_text, attach)
                 return pid, False
             raise e
@@ -1791,23 +1974,22 @@ def publish(token: str, group_id: str, text: str, link: str = "",
     try:
         return _try_post(token, att_str)
     except Exception as e:
-        print(f"[warn] Ошибка с токеном сообщества ({e}) — пробую с user_token...")
+        log(f"[warn] Ошибка с токеном сообщества ({e}) — пробую с user_token...")
         try:
             return _try_post(user_token or token, att_str)
         except Exception as e2:
-            print(f"[warn] Пост с вложениями не удался: {e2} — пробую без них")
+            log(f"[warn] Пост с вложениями не удался: {e2} — пробую без них")
 
     return _try_post(token, ""), False
 
 
 # ============================ Дедупликация ============================
 
-def item_key(item: dict) -> str:
+def item_key(item):
     return item.get("key") or item.get("link") or item.get("title", "")
 
 
-def normalize_title(raw: str) -> str:
-    """v5.16.8: нормализует название игры для кросс-источниковой дедупликации."""
+def normalize_title(raw):
     if not raw:
         return ""
     t = _clean_english_title(raw)
@@ -1823,8 +2005,7 @@ def normalize_title(raw: str) -> str:
     return t
 
 
-def giveaway_title_key(item_or_title) -> str:
-    """v5.16.8: стабильный ключ раздачи по названию (не зависит от источника)."""
+def giveaway_title_key(item_or_title):
     if isinstance(item_or_title, dict):
         title = item_or_title.get("title", "")
     else:
@@ -1835,18 +2016,15 @@ def giveaway_title_key(item_or_title) -> str:
     return f"giveaway_title:{norm}"
 
 
-def backfill_giveaway_titles(db: SeenDB):
-    """v5.16.8: помечает уже опубликованные раздачи, чтобы старые дубли не всплыли."""
+def backfill_giveaway_titles(db):
     try:
         cur = db.conn.cursor()
-        # 1) старые ключи GamerPower (gamerpower:<raw title>)
         cur.execute("SELECT key FROM seen WHERE key LIKE 'gamerpower:%'")
         for (k,) in cur.fetchall():
             raw = k.split(':', 1)[1] if ':' in k else k
             gt = giveaway_title_key(raw)
             if gt:
                 db.add(gt)
-        # 2) заголовки из опубликованных постов-раздач
         cur.execute("SELECT title, text FROM published_posts")
         for title, text in cur.fetchall():
             if not text:
@@ -1862,10 +2040,42 @@ def backfill_giveaway_titles(db: SeenDB):
                 if gt:
                     db.add(gt)
     except Exception as e:
-        print(f"[warn] backfill giveaway titles не удался: {e}")
+        log(f"[warn] backfill giveaway titles не удался: {e}")
 
 
-def update_health(post_title: str = None, post_source: str = None):
+def backfill_covers(seen):
+    try:
+        cur = seen.conn.cursor()
+        cur.execute(
+            "SELECT id, title, link, image_url, discount FROM published_posts "
+            "WHERE cover_file IS NULL OR cover_file = ''"
+        )
+        rows = cur.fetchall()
+    except Exception as e:
+        log(f"[warn] backfill covers: {e}")
+        return
+
+    for pid, title, link, image_url, discount in rows:
+        if not image_url:
+            continue
+        log(f"[backfill] обложка для #{pid}: {str(title)[:50]}")
+        raw = download_image(image_url, link)
+        if not raw:
+            continue
+        raw = to_jpeg(raw) or raw
+        branded = brand_image(raw, title or "", discount or "")
+        if not branded:
+            continue
+        cf = save_cover(branded, pid)
+        if cf:
+            seen.conn.execute(
+                "UPDATE published_posts SET cover_file = ? WHERE id = ?",
+                (cf, pid),
+            )
+            seen.conn.commit()
+
+
+def update_health(post_title=None, post_source=None):
     try:
         now = datetime.now(ZoneInfo(SCHEDULE_TZ)).isoformat(timespec="seconds")
         data = dict()
@@ -1886,14 +2096,13 @@ def update_health(post_title: str = None, post_source: str = None):
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, HEALTH_FILE)
     except Exception as e:
-        print(f"[warn] health.json не обновлён: {e}")
+        log(f"[warn] health.json не обновлён: {e}")
 
 
-def generate_weekly_digest(db: SeenDB, token: str, group_id: str, user_token: str, dry_run: bool):
-    """v5.16.0: Собирает топ-3 любых постов за неделю."""
+def generate_weekly_digest(db, token, group_id, user_token, dry_run):
     tz = ZoneInfo(SCHEDULE_TZ)
     now = datetime.now(tz)
-    if now.weekday() != 6:  # Sunday
+    if now.weekday() != 6:
         return
 
     digest_key = f"__sched:digest:{now:%Y-%m-%d}"
@@ -1913,7 +2122,7 @@ def generate_weekly_digest(db: SeenDB, token: str, group_id: str, user_token: st
             pass
 
     if not recent:
-        print("[info] Дайджест: нет постов за неделю.")
+        log("[info] Дайджест: нет постов за неделю.")
         db.add(digest_key)
         return
 
@@ -1936,9 +2145,9 @@ def generate_weekly_digest(db: SeenDB, token: str, group_id: str, user_token: st
     text = "\n".join(parts)
 
     if dry_run:
-        print("=" * 60)
-        print("[DIGEST]")
-        print(text)
+        log("=" * 60)
+        log("[DIGEST]")
+        log(text)
         db.add(digest_key)
         return
 
@@ -1951,9 +2160,9 @@ def generate_weekly_digest(db: SeenDB, token: str, group_id: str, user_token: st
             pass
 
         db.add(digest_key)
-        print(f"[ok] Дайджест недели опубликован (#{pid})")
+        log(f"[ok] Дайджест недели опубликован (#{pid})")
     except Exception as e:
-        print(f"[err] Не удалось опубликовать дайджест: {e}")
+        log(f"[err] Не удалось опубликовать дайджест: {e}")
 
 
 # ============================ main ============================
@@ -1966,7 +2175,7 @@ def main():
 
     if not token or not group_id:
         if not dry_run:
-            print("[warn] VK_TOKEN/VK_GROUP_ID не заданы — включаю dry-run (посты только в консоль, публикация не выполняется)")
+            log("[warn] VK_TOKEN/VK_GROUP_ID не заданы — включаю dry-run (посты только в консоль, публикация не выполняется)")
         dry_run = True
 
     if not dry_run:
@@ -1976,36 +2185,37 @@ def main():
     ratings_cache = load_ratings_cache()
     translate_cache = load_translate_cache()
 
+    if "--backfill-covers" in sys.argv:
+        backfill_covers(seen)
+        save_translate_cache(translate_cache)
+        return
+
     if not dry_run:
         backfill_giveaway_titles(seen)
 
-    queue = list()  # (rubric, kind, obj)
+    queue = list()
 
-    # --- Скидки Steam в приоритете ---
     for d in fetch_steam_deals(STEAM_REGIONS, STEAM_MIN_DISCOUNT,
                                STEAM_MAX_PER_RUN, seen=seen, cache=ratings_cache):
         queue.append(("Скидки Steam", "deal", d))
 
-    # --- Скидки Steam (DLC и Издания) ---
     for d in fetch_steam_extra_deals(seen):
         queue.append(("Скидки Steam (DLC)", "deal", d))
 
-    # --- VK Play скидки ---
     for d in fetch_vkplay_deals(seen):
         queue.append(("VK Play", "deal", d))
 
     if not dry_run:
         save_ratings_cache(ratings_cache)
 
-    # --- Раздачи из лент ---
     cutoff = datetime.now(timezone.utc) - timedelta(days=ONLY_FRESH_DAYS)
-    raw = list()  # (rubric, item, key)
+    raw = list()
     run_giveaway_titles = set()
 
     feeds = list(FEEDS)
     if datetime.now(timezone.utc).weekday() == AMAZON_WEEKDAY:
         feeds.append(AMAZON_FEED)
-        print("[info] сегодня воскресенье — проверяю и ленту Amazon (запас 3 мин)")
+        log("[info] сегодня воскресенье — проверяю и ленту Amazon (запас 3 мин)")
 
     def fetch_single_feed(rubric, url, tmo):
         return rubric, fetch_feed(url, timeout=tmo)
@@ -2043,7 +2253,7 @@ def main():
                         "texture", "3d model", "sprites", "art pack", "sprite",
                     ]
                     if any(w in text_lower for w in junk_words):
-                        print(f"[skip itch.io] отсеян мусор: {it['title'][:50]}")
+                        log(f"[skip itch.io] отсеян мусор: {it['title'][:50]}")
                         continue
 
                 need = RUBRIC_FILTERS.get(rubric)
@@ -2056,7 +2266,7 @@ def main():
 
                 gt = giveaway_title_key(it)
                 if gt and (gt in seen or gt in run_giveaway_titles):
-                    print(f"[skip] дубль раздачи (title): {it.get('title', '')[:60]}")
+                    log(f"[skip] дубль раздачи (title): {it.get('title', '')[:60]}")
                     continue
                 if gt:
                     run_giveaway_titles.add(gt)
@@ -2072,7 +2282,7 @@ def main():
 
         gt = giveaway_title_key(it)
         if gt and (gt in seen or gt in run_giveaway_titles):
-            print(f"[skip] дубль раздачи (title, GamerPower): {it.get('title', '')[:60]}")
+            log(f"[skip] дубль раздачи (title, GamerPower): {it.get('title', '')[:60]}")
             continue
         if gt:
             run_giveaway_titles.add(gt)
@@ -2094,9 +2304,8 @@ def main():
         mkey = f"epic-mystery:{item_key(it)}:{day}"
         if mkey not in seen:
             queue.append(("Epic Games Store", "mystery", dict(it, _mkey=mkey)))
-            print("[info] обнаружена тайная раздача Epic — тизер в приоритете")
+            log("[info] обнаружена тайная раздача Epic — тизер в приоритете")
 
-    # Группируем обычные раздачи по платформам
     normal_giveaways = [(r, it) for r, it in giveaways
                         if not (r == "Epic Games Store" and is_epic_mystery(it))]
 
@@ -2110,14 +2319,19 @@ def main():
         "Халява (RU)", "PS Plus",
     ]
 
+    def _group_sort_key(x):
+        w = x.get("worth") or 0
+        pub = x.get("published") or datetime(1970, 1, 1, tzinfo=timezone.utc)
+        return (w, pub)
+
     for p in preferred_order:
         if p in grouped:
-            items_to_post = grouped[p][:5]
+            items_to_post = sorted(grouped[p], key=_group_sort_key, reverse=True)[:5]
             queue.append((p, "giveaway_group", items_to_post))
             break
 
     if not queue:
-        print("[ok] новых раздач и скидок нет")
+        log("[ok] новых раздач и скидок нет")
         if not dry_run:
             generate_rss(seen)
             generate_weekly_digest(seen, token, group_id, user_token, dry_run)
@@ -2140,13 +2354,13 @@ def main():
             key = obj["_mkey"]
             link = obj.get("link", EPIC_FREE_GAMES_URL)
             title_for_img = obj.get("title", "")
-        else:  # giveaway_group
+        else:
             items = obj
             original_keys = [item_key(it) for it in items]
             key = f"group:{original_keys[0]}" if original_keys else f"group:{rubric}"
 
             if key in seen:
-                print(f"[skip] группа {rubric} уже публиковалась — пропускаю ({key[:80]})")
+                log(f"[skip] группа {rubric} уже публиковалась — пропускаю ({key[:80]})")
                 continue
 
             for it in items:
@@ -2159,17 +2373,16 @@ def main():
         sched_key = f"__sched:{pub_slot:%Y-%m-%d}" if pub_slot is not None else ""
 
         if pub_slot is not None and sched_key in seen:
-            print("[info] отложка на сегодня уже занята — публикую этот пост сразу")
+            log("[info] отложка на сегодня уже занята — публикую этот пост сразу")
             pub_slot = None
             sched_key = ""
 
         if not dry_run:
             if pub_slot is not None:
-                print(f"[info] публикация в отложку на {pub_slot.strftime('%d.%m %H:%M')} МСК")
+                log(f"[info] публикация в отложку на {pub_slot.strftime('%d.%m %H:%M')} МСК")
             else:
-                print("[info] публикация сразу")
+                log("[info] публикация сразу")
 
-        # 1. Раскрываем ссылки для групп
         if kind == "giveaway_group" and link:
             for it in items:
                 l = it.get('link', '')
@@ -2183,13 +2396,11 @@ def main():
                             it['link'] = extracted[0]
             link = items[0].get('link', '')
 
-        # 2. Проверка ссылки
         if kind in ("giveaway_group", "mystery") and link:
             if not check_url_alive(link):
-                print(f"[skip] {title_for_img[:40]} — битая ссылка, пропускаю пост")
+                log(f"[skip] {title_for_img[:40]} — битая ссылка, пропускаю пост")
                 continue
 
-        # 3. Скачиваем картинку
         img_url = (obj.get("image_url", "") if kind != "giveaway_group"
                    else items[0].get("image_url", ""))
         if not img_url and link:
@@ -2197,7 +2408,8 @@ def main():
 
         discount_text = ""
         if kind == "deal":
-            discount_text = f"-{obj['pct']}%"
+            pct = obj.get("pct", 0)
+            discount_text = "FREE" if pct >= 100 else f"-{pct}%"
         elif kind in ("giveaway_group", "mystery"):
             discount_text = "FREE"
 
@@ -2209,16 +2421,15 @@ def main():
                 if converted:
                     img_bytes = converted
                 else:
-                    print("[warn] картинка не конвертирована — пост без картинки")
+                    log("[warn] картинка не конвертирована — пост без картинки")
                     img_bytes = b""
 
         if img_bytes:
             img_bytes = brand_image(img_bytes, title_for_img, discount_text)
         else:
-            print("[info] обложка не найдена — генерирую картинку-заглушку")
+            log("[info] обложка не найдена — генерирую картинку-заглушку")
             img_bytes = make_placeholder_image(title_for_img, discount_text)
 
-        # 4. Сокращаем ссылки
         if kind == "giveaway_group":
             for it in items:
                 it['link'] = shorten_url(it.get('link', ''), token)
@@ -2239,23 +2450,29 @@ def main():
             q_answers = ["Да", "Нет", "Уже есть"]
             poll_att = create_vk_poll(user_token or token, group_id, q_title, q_answers)
             if poll_att:
-                print(f"[ok] опрос прикреплен: {poll_att}")
+                log(f"[ok] опрос прикреплен: {poll_att}")
+        elif ENABLE_POLLS and kind == "giveaway_group" and not dry_run:
+            poll_att = create_vk_poll(
+                user_token or token, group_id,
+                "Забираете что-то из подборки?", ["Да", "Нет", "Уже есть"]
+            )
+            if poll_att:
+                log(f"[ok] опрос прикреплен: {poll_att}")
 
         if dry_run:
-            print("=" * 60)
-            print(f"[RUBRIC] {rubric} ({kind})")
-            print(text)
-            print(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
-            print(f"[IMAGE] {img_url if img_url else ('заглушка' if img_bytes else '(картинку найти не удалось)')}")
+            log("=" * 60)
+            log(f"[RUBRIC] {rubric} ({kind})")
+            log(text)
+            log(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
+            log(f"[IMAGE] {img_url if img_url else ('заглушка' if img_bytes else '(картинку найти не удалось)')}")
             if poll_att:
-                print(f"[POLL] {poll_att}")
+                log(f"[POLL] {poll_att}")
             if pub_slot is not None:
-                print(f"[info] (dry-run) пост ушёл бы в отложку на {pub_slot.strftime('%d.%m %H:%M')} МСК")
+                log(f"[info] (dry-run) пост ушёл бы в отложку на {pub_slot.strftime('%d.%m %H:%M')} МСК")
             else:
-                print("[info] (dry-run) пост вышел бы сразу")
+                log("[info] (dry-run) пост вышел бы сразу")
             continue
 
-        # v5.16.6: пробуем user_token, при отказе — токен сообщества (и наоборот)
         photo_att = upload_photo(
             user_token or token,
             group_id,
@@ -2280,20 +2497,22 @@ def main():
                 seen.add(sched_key)
             update_health(post_title=title_for_img, post_source=rubric)
 
+            cover_file = save_cover(img_bytes, pid) if img_bytes else ""
             seen.log_post(
                 title=title_for_img,
                 text=text,
                 link=link,
                 image_url=img_url,
+                cover_file=cover_file,
+                discount=discount_text,
             )
 
             if in_schedule:
                 when = f" (выйдет {pub_slot.strftime('%d.%m %H:%M')} МСК)"
             else:
                 when = " (запасной веткой, сразу)"
-            print(f"[ok] пост #{pid} отправлен{when}: {title_for_img[:60]}")
+            log(f"[ok] пост #{pid} отправлен{when}: {title_for_img[:60]}")
 
-            # --- Отправка в Telegram ---
             try:
                 import inspect as _inspect
                 import notify_tg
@@ -2326,14 +2545,14 @@ def main():
                     try:
                         notify_tg.send_poll("Берём эту игру?", ["Да", "Нет", "Уже есть"])
                     except Exception as _poll_e:
-                        print(f"[tg] сбой отправки опроса: {_poll_e}")
+                        log(f"[tg] сбой отправки опроса: {_poll_e}")
 
             except Exception as _tg_e:
-                print(f"[tg] сбой отправки в Telegram (не критично): {_tg_e}")
+                log(f"[tg] сбой отправки в Telegram (не критично): {_tg_e}")
 
         except Exception as e:
-            print(f"[err] пост не опубликован: {e}")
-            print("[info] запись НЕ добавлена в БД — бот попробует снова на следующем прогоне")
+            log(f"[err] пост не опубликован: {e}")
+            log("[info] запись НЕ добавлена в БД — бот попробует снова на следующем прогоне")
             try:
                 import notify_tg
                 notify_tg.send_alert(f"❌ Ошибка публикации поста\n\n{title_for_img}\n\n{e}")
