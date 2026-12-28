@@ -34,3 +34,22 @@ vk_user_tokens.txt
 .env
 __pycache__/
 *.pyc
+
+# Логи
+bot.log
+bot.log.*
+
+# Секреты и токены
+vk_user_tokens.txt
+.env
+pkce.json
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Временные файлы миграции
+seen.json
+seen.json.bak
+seen.json.migrated
