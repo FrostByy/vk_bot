@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.18.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.18.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Начиная с v5.18.0:
 1. Steam Search HTML (_merge_steam_search_games) — обходит лимит featuredcategories 10 specials/регион.
@@ -14,33 +14,32 @@ VK Giveaways Bot v5.18.5 — публикует бесплатные игры И
 8. ENABLE_VKPLAY env: 0/false — отключить парсер VK Play.
 
 v5.18.1:
-9. Telegram-альбом для сборок раздач: если notify_tg.send_post принимает
-   images_urls — передаём список обложек, Telegram сам их скачает и покажет
-   альбомом. Fallback: коллаж (image_bytes) → одиночное фото (image_url) → текст.
+9. Telegram-альбом для сборок раздач (images_urls).
 
 v5.18.2:
-10. Фикс «Исторического минимума»: сравнение строгое (<), чтобы бейдж не
-    ставился повторно на ту же цену; учёт цены 0 (is not None) для 100%-скидок.
+10. Фикс «Исторического минимума»: строгое <, учёт цены 0.
 
 v5.18.3:
-11. CheapShark: браузерные заголовки (STEAM_UA + Accept: application/json) — попытка
-    обойти HTTP 400 от Cloudflare на /stores и /deals.
-12. Steam: явный лог [skip] ... уже в seen при пропуске дублей скидок.
+11. CheapShark: браузерные заголовки.
+12. Steam: лог [skip] ... уже в seen.
 
 v5.18.4:
-13. GamerPower: платформа "itch.io" → "itchio" (фикс HTTP 404).
-14. CheapShark: убран лишний параметр savings= из URL (фильтр уже в Python),
-    таймауты /stores и /deals подняты до 30 с.
-15. ENABLE_VKPLAY по умолчанию 0 (API VK Play отдаёт 404/не-JSON; включать
-    явно через ENABLE_VKPLAY=1).
+13. GamerPower: "itch.io" → "itchio".
+14. CheapShark: убран savings= из URL, timeout 30 с.
+15. ENABLE_VKPLAY по умолчанию 0.
 
 v5.18.5:
-16. upload_photo: разрешён пользовательский токен VK ID (vk2.a...) для загрузки
-    фото на стену (photos.getWallUploadServer / saveWallPhoto). Раньше он
-    отбрасывался проверкой startswith("vk2."), из-за чего фото уходило в
-    messages-загрузку и не прикреплялось к посту на стене.
-17. create_vk_poll: компактная сериализация answers (без пробелов), чтобы
-    urlencode не ломал JSON и VK не отвечал «should be at least one answer».
+16. upload_photo: разрешён vk2.a... (пользовательский токен VK ID) для wall-загрузки.
+17. create_vk_poll: компактный JSON.
+
+v5.18.6:
+18. create_vk_poll: answers передаётся как JSON-массив строк ["Да","Нет","Уже есть"].
+
+v5.18.7:
+19. ВК-галерея для сборок: для giveaway_group из 2+ игр загружается отдельная
+    обложка на каждую игру, в wall.post передаётся строка photo1,photo2,... —
+    ВК показывает сетку/слайдер. Опрос добавляется к тем же вложениям.
+    Коллаж для ВК больше не используется (оставлен как функция).
 """
 
 import os
@@ -163,7 +162,6 @@ RATING_TTL_DAYS = 7
 ENABLE_RU_TRANSLATION = os.environ.get("ENABLE_RU_TRANSLATION", "1") not in ("0", "false", "False")
 TRANSLATE_TITLES = os.environ.get("TRANSLATE_TITLES", "0") in ("1", "true", "True", "yes")
 TRANSLATE_CACHE_FILE = "translate_cache.json"
-# v5.18.4: VK Play API отдаёт 404/не-JSON — по умолчанию выключен
 ENABLE_VKPLAY = os.environ.get("ENABLE_VKPLAY", "0") not in ("0", "false", "False")
 ENABLE_CHEAPSHARK = os.environ.get("ENABLE_CHEAPSHARK", "1") not in ("0", "false", "False")
 
@@ -622,7 +620,6 @@ def _parse_worth(raw):
 
 
 def fetch_gamerpower():
-    # v5.18.4: "itchio" без точки (API GamerPower отдавал 404 на "itch.io")
     platforms = ["pc", "steam", "epic-games-store", "ubisoft", "gog", "itchio"]
     all_items = {}
 
@@ -804,7 +801,7 @@ def fetch_vkplay_deals(seen):
     return results
 
 
-# ============================ CheapShark API (v5.18.0 / v5.18.3 / v5.18.4) ============================
+# ============================ CheapShark API ============================
 
 def fetch_cheapshark_deals(seen, cache=None, min_savings=None, limit=None):
     if not ENABLE_CHEAPSHARK:
@@ -821,7 +818,6 @@ def fetch_cheapshark_deals(seen, cache=None, min_savings=None, limit=None):
     }
 
     try:
-        # v5.18.4: таймаут до 30 с
         stores_raw = json.loads(
             http_get("https://www.cheapshark.com/api/1.0/stores",
                      timeout=30, headers=cs_headers)
@@ -832,7 +828,6 @@ def fetch_cheapshark_deals(seen, cache=None, min_savings=None, limit=None):
         log(f"[warn] CheapShark stores недоступны: {e}")
         stores = {}
 
-    # v5.18.4: убран параметр savings= из URL (фильтр ниже в Python)
     url = (
         "https://www.cheapshark.com/api/1.0/deals"
         "?pageSize=40&sortBy=Savings&desc=1"
@@ -1464,7 +1459,6 @@ def fetch_steam_deals(regions, min_discount, limit, seen, cache=None):
         if rating_pct is None:
             log(f"[info] {g['title']}: рейтинг не получен — публикую без проверки (скидка {g['pct_max']}%)")
 
-        # v5.18.2: строгое < и is not None (учитываем цену 0)
         is_lowest = False
         if g.get("final_price_cents") is not None and g.get("currency"):
             old_min = seen.get_min_price(appid, g["currency"])
@@ -1907,7 +1901,6 @@ def _upload_photo_via_messages(token, group_id, image):
 
 
 def upload_photo(token, group_id, image, fallback_token=""):
-    # v5.18.5: разрешаем vk2.a... (пользовательский токен VK ID)
     tokens = []
     for t in (token, fallback_token):
         if t and t not in tokens:
@@ -2000,12 +1993,10 @@ def vk_api(method, token, max_attempts=3, **params):
 
 def create_vk_poll(token, group_id, question, answers):
     try:
-        answers_json = [{"text": a} for a in answers]
-        # v5.18.5: компактный JSON без пробелов, чтобы urlencode не ломал массив
         resp = vk_api("polls.create", token,
                       owner_id=-int(group_id),
                       question=question,
-                      answers=json.dumps(answers_json, ensure_ascii=False, separators=(",", ":")),
+                      answers=json.dumps(list(answers), ensure_ascii=False, separators=(",", ":")),
                       is_anonymous=1)
         poll_id = resp["id"]
         return f"poll-{group_id}_{poll_id}"
@@ -2679,7 +2670,6 @@ def main():
         original_keys = []
 
         if kind == "deal":
-            # v5.18.0: 100% скидка, уже опубликованная как раздача — пропускаем
             if obj.get("pct", 0) >= 100:
                 gt = giveaway_title_key(obj.get("title", ""))
                 if gt and gt in seen:
@@ -2697,7 +2687,6 @@ def main():
             title_for_img = obj.get("title", "")
         else:
             items = obj
-            # v5.18.0: отфильтровать игры, уже опубликованные как 100% скидка/раздача
             filtered = []
             for it in items:
                 gt = giveaway_title_key(it)
@@ -2764,8 +2753,27 @@ def main():
             discount_text = "FREE"
 
         img_bytes = b""
+        group_photo_blobs = []
+        group_photo_urls = []
+
+        # v5.18.7: для сборок 2+ игр — отдельная брендированная обложка на каждую
         if kind == "giveaway_group" and len(items) > 1:
-            img_bytes = make_collage(items, discount_text) or b""
+            for it in items:
+                iu = (it.get("image_url") or "").strip()
+                raw = download_image(iu, it.get("link", "")) if iu else b""
+                if raw:
+                    conv = to_jpeg(raw)
+                    if conv:
+                        raw = conv
+                branded = brand_image(raw, it.get("title", ""), discount_text) if raw else b""
+                if not branded:
+                    branded = make_placeholder_image(it.get("title", ""), discount_text)
+                if branded:
+                    group_photo_blobs.append(branded)
+                    group_photo_urls.append(iu)
+                    if not img_bytes:
+                        img_bytes = branded
+                        img_url = iu
 
         if not img_bytes:
             img_url = (obj.get("image_url", "") if kind != "giveaway_group"
@@ -2822,10 +2830,10 @@ def main():
             log(text)
             log(f"[ATTACH] {link if link else '(ссылки нет — пост без превью)'}")
             if img_bytes:
-                if img_url:
+                if kind == "giveaway_group" and len(group_photo_blobs) > 1:
+                    log(f"[IMAGE] {len(group_photo_blobs)} обложек (сетка/слайдер ВК)")
+                elif img_url:
                     log(f"[IMAGE] {img_url}")
-                elif kind == "giveaway_group" and len(items) > 1:
-                    log(f"[IMAGE] коллаж из {len(items)} обложек")
                 else:
                     log("[IMAGE] заглушка")
             else:
@@ -2838,12 +2846,27 @@ def main():
                 log("[info] (dry-run) пост вышел бы сразу")
             continue
 
-        photo_att = upload_photo(
-            user_token or token,
-            group_id,
-            img_bytes,
-            fallback_token=token if user_token else "",
-        ) if img_bytes else ""
+        photo_att = ""
+        if not dry_run:
+            if kind == "giveaway_group" and len(group_photo_blobs) > 1:
+                atts = []
+                for blob in group_photo_blobs:
+                    att = upload_photo(
+                        user_token or token, group_id, blob,
+                        fallback_token=token if user_token else "",
+                    )
+                    if att:
+                        atts.append(att)
+                if atts:
+                    photo_att = ",".join(atts)
+                    log(f"[ok] загружено обложек для галереи: {len(atts)}")
+            if not photo_att and img_bytes:
+                photo_att = upload_photo(
+                    user_token or token,
+                    group_id,
+                    img_bytes,
+                    fallback_token=token if user_token else "",
+                )
 
         try:
             pid, in_schedule = publish(token, group_id, text, link, photo_att, poll_att,
@@ -2907,7 +2930,6 @@ def main():
                         tg_kwargs["when"] = pub_slot
                     if "button_url" in sig.parameters:
                         tg_kwargs["button_url"] = link
-                    # v5.18.1: для сборок — альбом из обложек (Telegram сам их скачает)
                     if ("images_urls" in sig.parameters
                             and kind == "giveaway_group" and len(items) > 1):
                         urls = [
