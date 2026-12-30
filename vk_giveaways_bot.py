@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.18.1 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.18.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Начиная с v5.18.0:
 1. Steam Search HTML (_merge_steam_search_games) — обходит лимит featuredcategories 10 specials/регион.
@@ -17,6 +17,10 @@ v5.18.1:
 9. Telegram-альбом для сборок раздач: если notify_tg.send_post принимает
    images_urls — передаём список обложек, Telegram сам их скачает и покажет
    альбомом. Fallback: коллаж (image_bytes) → одиночное фото (image_url) → текст.
+
+v5.18.2:
+10. Фикс «Исторического минимума»: сравнение строгое (<), чтобы бейдж не
+    ставился повторно на ту же цену; учёт цены 0 (is not None) для 100%-скидок.
 """
 
 import os
@@ -1425,12 +1429,13 @@ def fetch_steam_deals(regions, min_discount, limit, seen, cache=None):
         if rating_pct is None:
             log(f"[info] {g['title']}: рейтинг не получен — публикую без проверки (скидка {g['pct_max']}%)")
 
+        # v5.18.2: строгое < и is not None (учитываем цену 0)
         is_lowest = False
-        if g.get("final_price_cents") and g.get("currency"):
+        if g.get("final_price_cents") is not None and g.get("currency"):
             old_min = seen.get_min_price(appid, g["currency"])
-            if old_min is not None and g["final_price_cents"] <= old_min:
+            if old_min is not None and g["final_price_cents"] < old_min:
                 is_lowest = True
-                log(f"[info] {g['title']}: ИСТОРИЧЕСКИЙ МИНИМУМ! ({g['final_price_cents']} <= {old_min})")
+                log(f"[info] {g['title']}: ИСТОРИЧЕСКИЙ МИНИМУМ! ({g['final_price_cents']} < {old_min})")
             seen.update_min_price(appid, g["final_price_cents"], g["currency"])
 
         out.append({
