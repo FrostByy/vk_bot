@@ -1,7 +1,7 @@
 # NOTES.md — шпаргалка проекта VK Giveaways Bot
 
 _Обновлено: 30.12.2026. Этот файл живёт в репозитории — git хранит каждую версию,
-потерять его больше нельзя. Актуальная версия бота: v5.18.7._
+потерять его больше нельзя. Актуальная версия бота: v5.18.8._
 
 ---
 
@@ -26,7 +26,7 @@ _Обновлено: 30.12.2026. Этот файл живёт в репозит�
 | Пришёл алерт `⚠️ HEALTH: в bot.log за сутки N ошибок` | `bot.log` | Открыть лог, найти строки `[err]`/`Traceback`. Последняя ошибка — в тексте алерта |
 | Пришёл алерт `⚠️ HEALTH: обложек слишком много` | `static/covers` | `cleanup_orphan_covers` не отработал. Проверить права на запись / `bot.db` |
 | `Method is not available for this profile type` | «Run bot» | ВК заблокировал постинг через user_token. Бот автоматически уйдет в текстовый режим. Это норма для неверифицированных приложений |
-| `CheapShark ... timed out` / `HTTP Error 400` | «Run bot» | Сеть/Cloudflare режет запрос. Не критично, можно временно отключить: `ENABLE_CHEAPSHARK=0` |
+| `CheapShark ... timed out` / `HTTP Error 400` | «Run bot» | Источник недоступен: из РФ — connection reset на уровне провайдера, с IP раннеров GitHub — 400 даже без параметров. Отключён в workflow (`ENABLE_CHEAPSHARK=0`, v5.18.8). Вернуть при смене окружения: `ENABLE_CHEAPSHARK=1` |
 | `VK Play ... не JSON` / `404 Not Found` | «Run bot» | Эндпоинты VK Play недоступны/сменились. По умолчанию выключены (`ENABLE_VKPLAY=0`) |
 | `GamerPower (itch.io) ... 404` | «Run bot» | Исправлено на `platform=itchio` (v5.18.4) |
 | `lootscraper_*_game.xml — записей: 0` | Логи лент | Источник временно пуст (это не падение). Epic/VGTimes/PS Plus/GamerPower продолжают работать |
@@ -49,10 +49,10 @@ Telegram. Работает круглосуточно на GitHub Actions — к
 
 | Файл | Назначение |
 |---|---|
-| `vk_giveaways_bot.py` | Сам бот: ленты, скидки Steam, картинки, публикация (**v5.18.7**) |
+| `vk_giveaways_bot.py` | Сам бот: ленты, скидки Steam, картинки, публикация (**v5.18.8**) |
 | `vk_refresh_launcher.py` | Лаунчер: обмен refresh-токена на access-токен под IP раннера (+ TG-алерты) |
 | `get_token.py` | Первичная авторизация VK ID (PKCE), получение токенов |
-| `notify_vk.py` | Алерт о падении бота в личку админу |
+| `notify_vk.py` | Алерт о падении бота в личку админа |
 | `notify_tg.py` | Дубль постов и алертов в Telegram (HTML, кнопки, альбомы, несколько чатов) |
 | `healthcheck.py` | Health-check: алерт в ВК и ТГ, если бот молчит (расширенные проверки) |
 | `dashboard.py` | Локальная админ-панель (Flask): health, логи, dispatch, dry-run preview, обложки, seen |
@@ -66,7 +66,7 @@ Telegram. Работает круглосуточно на GitHub Actions — к
 | `font.ttf` | Шрифт (Montserrat Bold) для генерации картинок |
 | `logo.png` | Логотип сообщества для водяного знака |
 | `run_bot.bat` | Локальный запуск (заглушки, без реальных токенов) |
-| `.github/workflows/` | `vk_giveaways.yaml`, `ci.yaml`, `healthcheck.yaml` |
+| `.github/workflows/` | `vk_giveaways.yaml` (+ шаг health-check внутри, v5.18.8), `ci.yaml`, `healthcheck.yaml` |
 | `NOTES.md` | Этот файл |
 
 > **Примечание:** в `vk_bot/.github/workflows/` используется расширение `.yaml` (`vk_giveaways.yaml`). Для GitHub Actions `.yml` и `.yaml` равнозначны.
@@ -111,7 +111,7 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 - **Epic Games:** всегда уходят в отложку на **19:00 МСК**.
 - **Остальные раздачи и скидки (Steam и т.д.):** публикуются сразу, если сейчас **с 10:00 до 21:00 МСК**. Ночью — откладываются до 10:00.
 - Лимит за прогон: `MAX_POSTS_PER_RUN + STEAM_MAX_PER_RUN + STEAM_MAX_EXTRA_PER_RUN = 1 + 2 + 1 = 4` поста. Приоритет: `mystery → deal → giveaway_group`.
-- Внутри `deal`-очереди: Steam (до 2), Steam DLC/издания (до 1), VK Play (если включён), CheapShark (до 2).
+- Внутри `deal`-очереди: Steam (до 2), Steam DLC/издания (до 1), VK Play (если включён), CheapShark (до 2, если включён — с v5.18.8 отключён).
 
 ## Ленты раздач и источники
 
@@ -120,7 +120,7 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 - **Извлечение нескольких ссылок:** если в статье упоминается несколько игр, бот вытаскивает все ссылки списком, первую ставит превью.
 - **Редиректы:** бот разворачивает редиректы GamerPower на прямые ссылки Epic/Steam.
 - **itch.io:** жесткий фильтр (маркеры `free`, `100% off`, отсев `asset`, `nsfw`, `template` и т.п.).
-- **CheapShark API:** скидки в GOG/Epic/Humble/Fanatical и др. Порог `70%`, до 2 постов, браузерные заголовки; `savings=` из URL убран, timeout 30 с. При 400 от Cloudflare просто пропускается. Отключить: `ENABLE_CHEAPSHARK=0`.
+- **CheapShark API:** скидки в GOG/Epic/Humble/Fanatical. **Отключён с v5.18.8** (`ENABLE_CHEAPSHARK=0` в workflow): cheapshark.com недоступен из РФ (connection reset у провайдера — проверено браузером и urllib с домашнего IP), а с IP GitHub Actions API отвечает `400 Bad Request` даже на запрос без параметров (`GET /stores`). Steam-specials и ленты покрывают те же данные. Вернуть: `ENABLE_CHEAPSHARK=1`.
 - **VK Play:** парсер скидок/бесплатных игр. По умолчанию выключен (`ENABLE_VKPLAY=0`), т.к. API отдаёт 404/не-JSON. Включить: `ENABLE_VKPLAY=1`.
 - **Steam Search HTML:** `_merge_steam_search_games` обходит лимит `featuredcategories` (10 specials/регион), догружая `/search/results/?specials=1&category1=998&cc=ru&l=russian&infinite=1`.
 - **DLC и издания:** `fetch_steam_extra_deals` — скидки ≥70% на DLC (`21`) и издания (`996`), `count=30`, `cc=ru&l=russian`. До 1 поста за прогон.
@@ -177,13 +177,15 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 
 ## Healthcheck
 
-`healthcheck.py` (workflow `healthcheck.yaml`, 10:00 МСК) проверяет:
+`healthcheck.py` проверяет:
 
 1. `last_run` старше `MAX_RUN_AGE_HOURS` (24).
 2. `last_post` старше `MAX_POST_AGE_DAYS` (3).
 3. `bot.db` отсутствует, пуст или последний пост в нём старше порога.
 4. Обложек в `static/covers` больше `MAX_COVERS` (2000).
 5. В `bot.log` за сутки ≥ `MAX_LOG_ERRORS_24H` (5) строк с `[err]`, `Traceback`, `invalid access_token`, `no access to call this method`, `user authorization failed`.
+
+Запускается двумя способами: workflow `healthcheck.yaml` (10:00 МСК) и **шагом «Health-check» в `vk_giveaways.yaml` сразу после «Run bot» с `if: always()` (v5.18.8)**. На раннере основного workflow шаг видит только bot.log текущего прогона (файл не коммитится) — это закрывает проверку №5 для свежих падений; полные «сутки» по-прежнему покрывает отдельный workflow.
 
 Алерт уходит в ВК (`VK_TOKEN` + `VK_ADMIN_ID`) и дублируется в Telegram (`TG_TOKEN` + `TG_ADMIN_ID`/`TG_CHAT_ID`).
 
@@ -223,18 +225,19 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 - **v5.18.5** — `upload_photo`: разрешён `vk2.a...` для wall-загрузки; `create_vk_poll`: компактный JSON.
 - **v5.18.6** — `create_vk_poll`: `answers` как JSON-массив строк `["Да","Нет","Уже есть"]`.
 - **v5.18.7** — ВК-галерея для сборок: отдельная обложка на каждую игру, `attachments=photo1,photo2,...` → сетка/слайдер. Коллаж для ВК больше не используется.
+- **v5.18.8** — CheapShark отключён в workflow (`ENABLE_CHEAPSHARK=0`): недоступен из РФ (connection reset), с IP раннеров — 400 даже без параметров. Шаг «Health-check» в основном workflow после «Run bot» (`if: always()`) — проверка №5 (bot.log) теперь реально работает на раннере.
 
 ## Известные особенности и риски
 
 - **ВК требует верификацию (Business ID)** для загрузки фото и опросов.
 - **VK ID-токен `vk2.a...`** может не проходить `photos.saveWallPhoto` / `saveMessagesPhoto` (`photo is undefined` / `Invalid hash`) — бот откатывается на токен сообщества и messages-загрузку.
 - **`polls.create`:** если опрос не создаётся (`should be at least one answer` / `Access denied`) — у токена нет scope `polls` или метод недоступен для профиля; пост выходит без опроса, это не критично.
-- **CheapShark** может отдавать `400 Bad Request` с IP GitHub Actions (Cloudflare). Не критично; можно `ENABLE_CHEAPSHARK=0`.
+- **CheapShark** недоступен из РФ (connection reset у провайдера) и отвечает `400 Bad Request` с IP GitHub Actions даже на запрос без параметров. Отключён (v5.18.8); данные дублируются Steam-скидками и лентами.
 - **VK Play** API отдаёт не-JSON/404 — по умолчанию выключен (`ENABLE_VKPLAY=0`).
 - **LootScraper-фиды** (steam/humble/gog/itch) периодически пустые.
 - **`vk.cc`** требует scope `shorten`; иначе fallback `is.gd`.
 - **`GH_PAT` истекает 08.07.2027** — продлить заранее.
-- **`bot.log` в `.gitignore`** — не коммитится, но healthcheck читает его на раннере.
+- **`bot.log` в `.gitignore`** — не коммитится. Шаг «Health-check» в основном workflow (v5.18.8) читает bot.log только что завершившегося прогона; отдельный workflow `healthcheck.yaml` на своём раннере этого файла не видит.
 
 ## Открытые дела
 
@@ -246,9 +249,15 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 - [x] Фикс `itchio`, чистка CheapShark URL, отключение VK Play (v5.18.4).
 - [x] Wall-загрузка через `vk2.a...`, фикс poll JSON (v5.18.5–v5.18.6).
 - [x] ВК-галерея (сетка/слайдер) для сборок (v5.18.7).
+- [x] Отключение CheapShark + шаг health-check в основном workflow (v5.18.8).
 - [ ] Продлить `GH_PAT` до 08.07.2027.
 - [ ] (Опц.) Добавить `shorten` в `get_token.py`, если нужен именно `vk.cc`.
 - [ ] (Опц.) Разобраться с `polls.create` под `vk2.a` (scope `polls` / доступ метода).
+- [ ] Исключить `steam:*`/`cheapshark:*` из TTL-чистки 30 дней (риск повторного поста затяжной распродажи).
+- [ ] Синхронизировать digest (просит 100) ↔ `published_posts` (хранит 50).
+- [ ] Перевести штампы `log()` в UTC (gmtime): локально МСК, на Actions UTC — окно «за сутки» в healthcheck локально врёт на 3 часа.
+- [ ] Гейт `cleanup_orphan_covers` по отложкам: не трогать обложки постов с `published_at` в будущем.
+- [ ] Дополнить тест бейджа случаем 100%-скидки (цена `0`).
 
 ## План «Б» (если ротация сломается)
 

@@ -43,7 +43,30 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
+          # Рубильники источников (v5.18.8):
+          # ENABLE_VKPLAY — эндпоинты VK Play отдают 404/не-JSON (в коде и так дефолт 0);
+          # ENABLE_CHEAPSHARK — cheapshark.com недоступен из РФ (connection reset на уровне
+          # провайдера), а с IP раннеров GitHub API отвечает 400 даже на запрос без
+          # параметров (проверено 30.12.2026). Данные дублируются Steam-скидками.
+          ENABLE_VKPLAY: "0"
+          ENABLE_CHEAPSHARK: "0"
         run: python vk_refresh_launcher.py
+
+      # Health-check сразу после прогона (v5.18.8): bot.log на раннере только что
+      # создан ботом, поэтому проверка №5 (ошибки в логе за сутки) теперь реально
+      # срабатывает — раньше этого шага не было, и алерт не приходил никогда.
+      # if: always() — шаг выполняется даже при падении «Run bot».
+      # Примечание: на раннере виден только bot.log текущего прогона (файл не
+      # коммитится), полные «сутки» покрываются локальным запуском healthcheck.
+      - name: Health-check
+        if: always()
+        env:
+          VK_TOKEN: ${{ secrets.VK_TOKEN }}
+          VK_ADMIN_ID: ${{ secrets.VK_ADMIN_ID }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
+        run: python healthcheck.py
 
       - name: Upload bot.log
         if: always()

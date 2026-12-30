@@ -1,4 +1,4 @@
-# 🎮 VK Giveaways Bot (v5.18.7)
+# 🎮 VK Giveaways Bot (v5.18.8)
 
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/release/python-3120/)
 [![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-Active-brightgreen)](https://github.com/FrostByy/vk_bot/actions)
@@ -13,7 +13,7 @@
 ## ✨ Что умеет бот
 
 ### 🔍 Поиск и фильтрация контента
-*   **Обширные источники:** Epic Games Store, Steam, GOG, Humble, VGTimes, PlayStation Plus, Amazon Prime Gaming, GamerPower, **CheapShark** и **VK Play** (опционально, по умолчанию выключен).
+*   **Обширные источники:** Epic Games Store, Steam, GOG, Humble, VGTimes, PlayStation Plus, GamerPower, **VK Play** (опционально, по умолчанию выключен), **CheapShark** (опционально; с v5.18.8 отключён в workflow — см. «Важно»).
 *   **Steam Search HTML:** Обходит лимит `featuredcategories` (10 specials на регион) — догружает страницы поиска Steam.
 *   **DLC и издания:** Отдельный поиск скидок ≥70% на DLC и издания Steam (`cc=ru&l=russian`, `count=30`).
 *   **Мобильные игры:** Отслеживает временно бесплатные игры для Android и iOS.
@@ -42,13 +42,13 @@
 ## 🛡️ Надежность и Архитектура
 
 *   **База данных SQLite:** История публикаций, цены и ключи `seen` хранятся в `bot.db`.
-*   **Мониторинг (Health-check):** Отдельный workflow раз в день проверяет, не упал ли бот. Алерты в ВК и Telegram приходят, если:
+*   **Мониторинг (Health-check):** Отдельный workflow раз в день **плюс шаг «Health-check» в основном workflow сразу после «Run bot» с `if: always()` (v5.18.8)**. Алерты в ВК и Telegram приходят, если:
     *   `last_run` старше 24 часов (cron сломан);
     *   `last_post` старше 3 дней (бот молчит);
     *   `bot.db` отсутствует, пуст или последний пост в нём старше порога;
     *   в `static/covers` больше 2000 файлов;
-    *   в `bot.log` за сутки ≥5 строк с ошибками.
-*   **Отказоустойчивость:** Сетевые запросы (VK, TG, парсеры) имеют retries. При недоступности CheapShark/VK Play/GamerPower-платформ бот пишет `[warn]` и продолжает работу. При отказе ВК сократить ссылку — fallback на `is.gd`. При проблемах с wall-загрузкой фото через `vk2.a` — автоматический откат на `vk1.a` + messages-загрузку.
+    *   в `bot.log` за сутки ≥5 строк с ошибками (шаг в основном workflow видит лог только что завершившегося прогона).
+*   **Отказоустойчивость:** Сетевые запросы (VK, TG, парсеры) имеют retries. При недоступности VK Play/GamerPower-платформ бот пишет `[warn]` и продолжает работу. При отказе ВК сократить ссылку — fallback на `is.gd`. При проблемах с wall-загрузкой фото через `vk2.a` — автоматический откат на `vk1.a` + messages-загрузку.
 *   **Авторизация VK ID:** Обмен refresh-токена на access-токен на серверах GitHub для обхода блокировок по IP; при сбое лаунчер шлёт TG-алерт.
 *   **Тестирование:** CI прогоняет `pytest` (15 тестов) и `dry-run` бота при каждом пуше.
 
@@ -98,7 +98,7 @@ vk_bot/
 ├── feed.xml                 # Генерируемая RSS-лента
 ├── health.json              # Состояние бота (последний запуск/пост)
 ├── translate_cache.json     # Кэш переводов
-└── .github/workflows/       # vk_giveaways.yaml, ci.yaml, healthcheck.yaml
+└── .github/workflows/       # vk_giveaways.yaml (+ health-check шаг), ci.yaml, healthcheck.yaml
 ```
 
 ---
@@ -117,8 +117,8 @@ vk_bot/
 
 | Переменная | По умолчанию | Что делает |
 |---|---|---|
-| `ENABLE_VKPLAY` | `0` | `1` — включить парсер VK Play (по умолчанию выключен, т.к. API отдаёт 404/не-JSON) |
-| `ENABLE_CHEAPSHARK` | `1` | `0`/`false` — отключить CheapShark API (если мешают 400 от Cloudflare) |
+| `ENABLE_VKPLAY` | `0` | `1` — включить парсер VK Play (по умолчанию выключен, т.к. API отдаёт 404/не-JSON); в workflow закреплён `0` |
+| `ENABLE_CHEAPSHARK` | `1` в коде, `0` в workflow | `0`/`false` — отключить CheapShark API. С v5.18.8 отключён в workflow: сайт недоступен из РФ (connection reset), а с IP раннеров GitHub API отвечает 400 даже без параметров |
 | `ENABLE_RU_TRANSLATION` | `1` | `0`/`false` — отключить перевод описаний на русский |
 | `TRANSLATE_TITLES` | `0` | `1` — переводить и названия игр (по умолчанию только описания) |
 | `TG_THREAD_ID` | — | ID топика в супергруппе Telegram |
@@ -132,6 +132,7 @@ vk_bot/
 
 *   Все секреты и токены хранятся исключительно в GitHub Secrets.
 *   ВК требует верификации организации (Business ID) для загрузки фото через API. Бот автоматически адаптируется: если картинка не загружается, он публикует пост текстом со ссылкой (ВК сам подтянет превью).
-*   `bot.log` добавлен в `.gitignore` — лог не коммитится, но `healthcheck.py` читает его локально на раннере.
+*   `bot.log` добавлен в `.gitignore` — лог не коммитится. Шаг «Health-check» в основном workflow (v5.18.8) читает только что созданный bot.log текущего прогона; отдельный workflow `healthcheck.yaml` на своём раннере этого файла не видит.
+*   **CheapShark (с v5.18.8 отключён):** cheapshark.com недоступен из РФ на уровне соединения (connection reset), а с IP GitHub Actions API отвечает `400 Bad Request` даже на запрос без параметров (`GET /stores`, проверено 30.12.2026). Данные дублируются Steam-скидками и лентами. Вернуть: `ENABLE_CHEAPSHARK=1`.
 *   В `.github/workflows/` используется `vk_giveaways.yaml` — для GitHub Actions расширения `.yaml` и `.yml` равнозначны.
 *   Для сборок из 2+ игр ВК показывает сетку/слайдер из отдельных обложек (v5.18.7); для одиночных постов — одну брендированную обложку.
