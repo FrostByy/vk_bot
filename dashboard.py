@@ -26,7 +26,7 @@ app = Flask(__name__)
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "FrostByy/vk_bot")
 GH_PAT = os.environ.get("GH_PAT", "")
 WORKFLOW_MAP = {
-    "bot": "vk_giveaways.yml",
+    "bot": "vk_giveaways.yaml",   # было vk_giveaways.yml
     "ci": "ci.yaml",
     "health": "healthcheck.yaml",
 }
