@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.18.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.18.5 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Начиная с v5.18.0:
 1. Steam Search HTML (_merge_steam_search_games) — обходит лимит featuredcategories 10 specials/регион.
@@ -33,6 +33,14 @@ v5.18.4:
     таймауты /stores и /deals подняты до 30 с.
 15. ENABLE_VKPLAY по умолчанию 0 (API VK Play отдаёт 404/не-JSON; включать
     явно через ENABLE_VKPLAY=1).
+
+v5.18.5:
+16. upload_photo: разрешён пользовательский токен VK ID (vk2.a...) для загрузки
+    фото на стену (photos.getWallUploadServer / saveWallPhoto). Раньше он
+    отбрасывался проверкой startswith("vk2."), из-за чего фото уходило в
+    messages-загрузку и не прикреплялось к посту на стене.
+17. create_vk_poll: компактная сериализация answers (без пробелов), чтобы
+    urlencode не ломал JSON и VK не отвечал «should be at least one answer».
 """
 
 import os
@@ -1899,13 +1907,14 @@ def _upload_photo_via_messages(token, group_id, image):
 
 
 def upload_photo(token, group_id, image, fallback_token=""):
+    # v5.18.5: разрешаем vk2.a... (пользовательский токен VK ID)
     tokens = []
     for t in (token, fallback_token):
-        if t and t not in tokens and not t.startswith("vk2."):
+        if t and t not in tokens:
             tokens.append(t)
 
     if not tokens:
-        log("[warn] нет подходящего токена для загрузки фото (нужен vk1.a.*)")
+        log("[warn] нет подходящего токена для загрузки фото")
         return ""
 
     for t in tokens:
@@ -1992,10 +2001,11 @@ def vk_api(method, token, max_attempts=3, **params):
 def create_vk_poll(token, group_id, question, answers):
     try:
         answers_json = [{"text": a} for a in answers]
+        # v5.18.5: компактный JSON без пробелов, чтобы urlencode не ломал массив
         resp = vk_api("polls.create", token,
                       owner_id=-int(group_id),
                       question=question,
-                      answers=json.dumps(answers_json),
+                      answers=json.dumps(answers_json, ensure_ascii=False, separators=(",", ":")),
                       is_anonymous=1)
         poll_id = resp["id"]
         return f"poll-{group_id}_{poll_id}"
