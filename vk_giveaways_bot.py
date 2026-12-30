@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.18.2 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.18.4 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Начиная с v5.18.0:
 1. Steam Search HTML (_merge_steam_search_games) — обходит лимит featuredcategories 10 specials/регион.
@@ -21,6 +21,18 @@ v5.18.1:
 v5.18.2:
 10. Фикс «Исторического минимума»: сравнение строгое (<), чтобы бейдж не
     ставился повторно на ту же цену; учёт цены 0 (is not None) для 100%-скидок.
+
+v5.18.3:
+11. CheapShark: браузерные заголовки (STEAM_UA + Accept: application/json) — попытка
+    обойти HTTP 400 от Cloudflare на /stores и /deals.
+12. Steam: явный лог [skip] ... уже в seen при пропуске дублей скидок.
+
+v5.18.4:
+13. GamerPower: платформа "itch.io" → "itchio" (фикс HTTP 404).
+14. CheapShark: убран лишний параметр savings= из URL (фильтр уже в Python),
+    таймауты /stores и /deals подняты до 30 с.
+15. ENABLE_VKPLAY по умолчанию 0 (API VK Play отдаёт 404/не-JSON; включать
+    явно через ENABLE_VKPLAY=1).
 """
 
 import os
@@ -143,7 +155,8 @@ RATING_TTL_DAYS = 7
 ENABLE_RU_TRANSLATION = os.environ.get("ENABLE_RU_TRANSLATION", "1") not in ("0", "false", "False")
 TRANSLATE_TITLES = os.environ.get("TRANSLATE_TITLES", "0") in ("1", "true", "True", "yes")
 TRANSLATE_CACHE_FILE = "translate_cache.json"
-ENABLE_VKPLAY = os.environ.get("ENABLE_VKPLAY", "1") not in ("0", "false", "False")
+# v5.18.4: VK Play API отдаёт 404/не-JSON — по умолчанию выключен
+ENABLE_VKPLAY = os.environ.get("ENABLE_VKPLAY", "0") not in ("0", "false", "False")
 ENABLE_CHEAPSHARK = os.environ.get("ENABLE_CHEAPSHARK", "1") not in ("0", "false", "False")
 
 ENABLE_POLLS = True
@@ -601,7 +614,8 @@ def _parse_worth(raw):
 
 
 def fetch_gamerpower():
-    platforms = ["pc", "steam", "epic-games-store", "ubisoft", "gog", "itch.io"]
+    # v5.18.4: "itchio" без точки (API GamerPower отдавал 404 на "itch.io")
+    platforms = ["pc", "steam", "epic-games-store", "ubisoft", "gog", "itchio"]
     all_items = {}
 
     for platform in platforms:
@@ -782,7 +796,7 @@ def fetch_vkplay_deals(seen):
     return results
 
 
-# ============================ CheapShark API (v5.18.0) ============================
+# ============================ CheapShark API (v5.18.0 / v5.18.3 / v5.18.4) ============================
 
 def fetch_cheapshark_deals(seen, cache=None, min_savings=None, limit=None):
     if not ENABLE_CHEAPSHARK:
@@ -792,9 +806,17 @@ def fetch_cheapshark_deals(seen, cache=None, min_savings=None, limit=None):
     if limit is None:
         limit = CHEAPSHARK_MAX_PER_RUN
 
+    cs_headers = {
+        "User-Agent": STEAM_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+    }
+
     try:
+        # v5.18.4: таймаут до 30 с
         stores_raw = json.loads(
-            http_get("https://www.cheapshark.com/api/1.0/stores", timeout=15)
+            http_get("https://www.cheapshark.com/api/1.0/stores",
+                     timeout=30, headers=cs_headers)
             .decode("utf-8", "ignore")
         )
         stores = {str(s.get("storeID")): s.get("storeName", "") for s in stores_raw}
@@ -802,12 +824,16 @@ def fetch_cheapshark_deals(seen, cache=None, min_savings=None, limit=None):
         log(f"[warn] CheapShark stores недоступны: {e}")
         stores = {}
 
+    # v5.18.4: убран параметр savings= из URL (фильтр ниже в Python)
     url = (
         "https://www.cheapshark.com/api/1.0/deals"
-        f"?savings={min_savings}&pageSize=40&sortBy=Savings&desc=1"
+        "?pageSize=40&sortBy=Savings&desc=1"
     )
     try:
-        deals = json.loads(http_get(url, timeout=20).decode("utf-8", "ignore"))
+        deals = json.loads(
+            http_get(url, timeout=30, headers=cs_headers)
+            .decode("utf-8", "ignore")
+        )
         if not isinstance(deals, list):
             log("[warn] CheapShark: ответ не список")
             return []
@@ -1401,6 +1427,7 @@ def fetch_steam_deals(regions, min_discount, limit, seen, cache=None):
             continue
         key = f"steam:{appid}"
         if key in seen:
+            log(f"[skip] {g.get('title', appid)}: уже в seen")
             continue
 
         hint = g.get("rating_hint")

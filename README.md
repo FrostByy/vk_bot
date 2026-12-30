@@ -1,4 +1,4 @@
-# 🎮 VK Giveaways Bot (v5.18.3)
+# 🎮 VK Giveaways Bot (v5.18.4)
 
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/release/python-3120/)
 [![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-Active-brightgreen)](https://github.com/FrostByy/vk_bot/actions)
@@ -13,7 +13,7 @@
 ## ✨ Что умеет бот
 
 ### 🔍 Поиск и фильтрация контента
-*   **Обширные источники:** Epic Games Store, Steam, GOG, Humble, VGTimes, PlayStation Plus, Amazon Prime Gaming, GamerPower, **CheapShark** (GOG / Epic / Humble / Fanatical и др.) и **VK Play**.
+*   **Обширные источники:** Epic Games Store, Steam, GOG, Humble, VGTimes, PlayStation Plus, Amazon Prime Gaming, GamerPower, **CheapShark** (GOG / Epic / Humble / Fanatical и др.) и **VK Play** (опционально, по умолчанию отключён).
 *   **Steam Search HTML:** Обходит лимит `featuredcategories` (10 specials на регион) — догружает страницы поиска Steam, чтобы находить больше скидок за прогон.
 *   **DLC и издания:** Отдельный поиск скидок ≥70% на DLC и издания Steam (`cc=ru&l=russian`, `count=30`).
 *   **Мобильные игры:** Отслеживает временно бесплатные игры для Android и iOS.
@@ -65,17 +65,22 @@
 *   **Удаление ключей из `seen`** и просмотр/очистка orphan-обложек в `static/covers`.
 
 **Как запустить:**
+
 ```bash
 # Установите зависимости (если еще не сделано)
 pip install -r requirements.txt
 
 # Запустите сервер
 python dashboard.py
+```
 
-Откройте http://localhost:5000. Для кнопок dispatch задайте GH_PAT в env.
+Откройте `http://localhost:5000`. Для кнопок dispatch задайте `GH_PAT` в переменных окружения.
 
+---
 
+## 📁 Структура репозитория
 
+```text
 vk_bot/
 ├── vk_giveaways_bot.py      # Основной скрипт: парсинг, фильтрация, публикация
 ├── vk_refresh_launcher.py   # Обмен refresh-токена VK для работы на сервере
@@ -94,51 +99,39 @@ vk_bot/
 ├── health.json              # Состояние бота (последний запуск/пост)
 ├── translate_cache.json     # Кэш переводов
 └── .github/workflows/       # vk_giveaways.yaml, ci.yaml, healthcheck.yaml
-
-
-
-⚙️ Настройка (для запуска в своем репозитории)
-Форкните репозиторий.
-
-В настройках репозитория (Settings → Secrets and variables → Actions) добавьте ключи:
-
-1. VK_TOKEN, VK_GROUP_ID, VK_USER_TOKEN (или VK_REFRESH_TOKEN + VK_DEVICE_ID) — для работы с ВК.
-
-2. TG_TOKEN, TG_CHAT_ID (можно список через запятую) — для Telegram.
-
-3. GH_PAT — для автоматической ротации токенов и dispatch из дашборда.
-
-4. Замените logo.png и font.ttf на свои, чтобы посты были уникальными.
-
-5. Включите GitHub Actions во вкладке Actions.
-
-Переменные окружения (опционально)
-Переменная	По умолчанию	Что делает
-ENABLE_VKPLAY	1	0/false — отключить парсер VK Play
-ENABLE_CHEAPSHARK	1	0/false — отключить CheapShark API
-ENABLE_RU_TRANSLATION	1	0/false — отключить перевод описаний на русский
-TRANSLATE_TITLES	0	1 — переводить и названия игр (по умолчанию только описания)
-TG_THREAD_ID	—	ID топика в супергруппе Telegram
-BOT_LOG_FILE	bot.log	Путь к логу
-COVERS_DIR	static/covers	Куда складывать обложки
-DASHBOARD_DEBUG	0	1 — включить debug-режим Flask
-
-
-⚠️ Важно
-Все секреты и токены хранятся исключительно в GitHub Secrets.
-
-ВК требует верификации организации (Business ID) для загрузки фото через API. Бот автоматически адаптируется: если картинка не загружается, он публикует пост текстом со ссылкой (ВК сам подтянет превью).
-
-bot.log добавлен в .gitignore — лог не коммитится, но healthcheck.py читает его локально на раннере.
-
-В .github/workflows/ используется vk_giveaways.yaml — для GitHub Actions расширения .yaml и .yml равнозначны.
-
+```
 
 ---
 
-**Что исправлено/добавлено в обоих файлах:**
-- Версия обновлена до **v5.18.3**.
-- Добавлена история v5.18.1 (альбомы TG + дашборд), v5.18.2 (`<` и `0` в price history), v5.18.3 (заголовки CheapShark + лог `seen` для Steam).
-- Зафиксированы реальные симптомы из лога: таймауты CheapShark, 404/не-JSON VK Play, пустые LootScraper-фиды, `invalid access_token (4)` при локальном dry-run, 403 на странице обложки → заглушка.
-- Упомянут `vk_giveaways.yaml` и `WORKFLOW_MAP` в дашборде.
-- В `README.md` починена вся сломанная разметка (закрыты блоки кода, восстановлены заголовки, исправлена опечатка `обложкиЫ`).
+## ⚙️ Настройка (для запуска в своем репозитории)
+
+1. Форкните репозиторий.
+2. В настройках репозитория (**Settings → Secrets and variables → Actions**) добавьте ключи:
+    *   `VK_TOKEN`, `VK_GROUP_ID`, `VK_USER_TOKEN` (или `VK_REFRESH_TOKEN` + `VK_DEVICE_ID`) — для работы с ВК.
+    *   `TG_TOKEN`, `TG_CHAT_ID` (можно список через запятую) — для Telegram.
+    *   `GH_PAT` — для автоматической ротации токенов и dispatch из дашборда.
+3. Замените `logo.png` и `font.ttf` на свои, чтобы посты были уникальными.
+4. Включите GitHub Actions во вкладке **Actions**.
+
+### Переменные окружения (опционально)
+
+| Переменная | По умолчанию | Что делает |
+|---|---|---|
+| `ENABLE_VKPLAY` | `0` | `1` — включить парсер VK Play (с v5.18.4 выключен по умолчанию, т.к. API отдаёт 404/не-JSON) |
+| `ENABLE_CHEAPSHARK` | `1` | `0`/`false` — отключить CheapShark API |
+| `ENABLE_RU_TRANSLATION` | `1` | `0`/`false` — отключить перевод описаний на русский |
+| `TRANSLATE_TITLES` | `0` | `1` — переводить и названия игр (по умолчанию только описания) |
+| `TG_THREAD_ID` | — | ID топика в супергруппе Telegram |
+| `BOT_LOG_FILE` | `bot.log` | Путь к логу |
+| `COVERS_DIR` | `static/covers` | Куда складывать обложки |
+| `DASHBOARD_DEBUG` | `0` | `1` — включить debug-режим Flask |
+
+---
+
+## ⚠️ Важно
+
+*   Все секреты и токены хранятся исключительно в GitHub Secrets.
+*   ВК требует верификации организации (Business ID) для загрузки фото через API. Бот автоматически адаптируется: если картинка не загружается, он публикует пост текстом со ссылкой (ВК сам подтянет превью).
+*   `bot.log` добавлен в `.gitignore` — лог не коммитится, но `healthcheck.py` читает его локально на раннере.
+*   В `.github/workflows/` используется `vk_giveaways.yaml` — для GitHub Actions расширения `.yaml` и `.yml` равнозначны.
+*   Сокращение ссылок: при недоступности `VK_TOKEN` (или отсутствии scope `shorten`) используется fallback `is.gd`; `vk.cc` работает, только если у токена есть право `shorten`.
