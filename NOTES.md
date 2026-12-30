@@ -1,7 +1,7 @@
 # NOTES.md — шпаргалка проекта VK Giveaways Bot
 
 _Обновлено: 30.12.2026. Этот файл живёт в репозитории — git хранит каждую версию,
-потерять его больше нельзя. Актуальная версия бота: v5.18.4._
+потерять его больше нельзя. Актуальная версия бота: v5.18.7._
 
 ---
 
@@ -26,13 +26,16 @@ _Обновлено: 30.12.2026. Этот файл живёт в репозит�
 | Пришёл алерт `⚠️ HEALTH: в bot.log за сутки N ошибок` | `bot.log` | Открыть лог, найти строки `[err]`/`Traceback`. Последняя ошибка — в тексте алерта |
 | Пришёл алерт `⚠️ HEALTH: обложек слишком много` | `static/covers` | `cleanup_orphan_covers` не отработал. Проверить права на запись / `bot.db` |
 | `Method is not available for this profile type` | «Run bot» | ВК заблокировал постинг через user_token. Бот автоматически уйдет в текстовый режим. Это норма для неверифицированных приложений |
-| `CheapShark ... timed out` / `HTTP Error 400` | «Run bot» | Сеть/Cloudflare режет запрос. Не критично, но можно временно отключить: `ENABLE_CHEAPSHARK=0` |
-| `VK Play ... не JSON` / `404 Not Found` | «Run bot» | Эндпоинты VK Play недоступны/сменились. С v5.18.4 по умолчанию выключены (`ENABLE_VKPLAY=0`) |
-| `GamerPower (itch.io) ... 404` | «Run bot» | В v5.18.4 исправлено на `platform=itchio` |
+| `CheapShark ... timed out` / `HTTP Error 400` | «Run bot» | Сеть/Cloudflare режет запрос. Не критично, можно временно отключить: `ENABLE_CHEAPSHARK=0` |
+| `VK Play ... не JSON` / `404 Not Found` | «Run bot» | Эндпоинты VK Play недоступны/сменились. По умолчанию выключены (`ENABLE_VKPLAY=0`) |
+| `GamerPower (itch.io) ... 404` | «Run bot» | Исправлено на `platform=itchio` (v5.18.4) |
 | `lootscraper_*_game.xml — записей: 0` | Логи лент | Источник временно пуст (это не падение). Epic/VGTimes/PS Plus/GamerPower продолжают работать |
-| `ВК не сократил ссылку: invalid access_token (4)` в `--dry-run` | Локальный запуск | Норма для локального dry-run без продового `VK_TOKEN` — сработает fallback `is.gd` (для `vk.cc` нужен scope `shorten`, которого нет в `get_token.py`) |
+| `ВК не сократил ссылку: invalid access_token (4)` в `--dry-run` | Локальный запуск | Норма для локального dry-run без продового `VK_TOKEN` — сработает fallback `is.gd` |
 | `страница раздачи недоступна: HTTP 403` | Генерация обложки | Источник закрыл парсер — бот сгенерирует брендированную картинку-заглушку |
 | Кнопка в дашборде «Run bot» даёт 404 | `dashboard.py` | Проверь `WORKFLOW_MAP`: там должен быть `vk_giveaways.yaml` (а не `.yml`) |
+| `wall-загрузка не удалась (токен vk2.a....): ... photo is undefined` / `messages ... Invalid hash` | «Run bot» | VK ID-токен `vk2.a` не смог загрузить фото этим методом — бот корректно откатился на `vk1.a` + `messages` (`photo-..._...`). Если пост вышел с фото — всё штатно. Если нужны фото на стене именно через user-token — проверить права/верификацию приложения |
+| `Не удалось создать опрос: ... should be at least one answer` | «Run bot» | В v5.18.6+ `answers` передаётся как JSON-массив строк. Если предупреждение осталось: (1) убедиться, что на раннере актуальный `vk_giveaways_bot.py`; (2) у `VK_TOKEN_USER` нет scope `polls` или VK ID-токен не позволяет `polls.create` от имени сообщества — тогда опрос просто не создаётся, пост выходит без него |
+| Сборка из 2+ игр вышла без сетки/слайдера, только 1 фото | «Run bot» | В v5.18.7 для сборок грузится отдельная обложка на каждую игру и передаётся `attachments=photo1,photo2,...`. Если в логе нет `[ok] загружено обложек для галереи: N` — проверить, что на раннере версия ≥ v5.18.7 |
 
 ---
 
@@ -46,7 +49,7 @@ Telegram. Работает круглосуточно на GitHub Actions — к
 
 | Файл | Назначение |
 |---|---|
-| `vk_giveaways_bot.py` | Сам бот: ленты, скидки Steam, картинки, публикация (**v5.18.4**) |
+| `vk_giveaways_bot.py` | Сам бот: ленты, скидки Steam, картинки, публикация (**v5.18.7**) |
 | `vk_refresh_launcher.py` | Лаунчер: обмен refresh-токена на access-токен под IP раннера (+ TG-алерты) |
 | `get_token.py` | Первичная авторизация VK ID (PKCE), получение токенов |
 | `notify_vk.py` | Алерт о падении бота в личку админу |
@@ -84,7 +87,7 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 **Если цепочка оборвалась**: `python get_token.py gen` → ссылка → вставить адрес в `get_token.py` → взять `refresh_token` → в секрет `VK_REFRESH_TOKEN`.
 
 **Скоупы:** `wall photos groups offline`. CLIENT_ID = 54876735.
-(Если нужен именно `vk.cc` вместо `is.gd`, потребуется добавить `shorten` в `SCOPES` и переавторизоваться; сейчас работает fallback `is.gd`.)
+(Для `vk.cc` нужен scope `shorten`; сейчас при недоступности ВК-сокращения работает fallback `is.gd`.)
 
 ## Секреты GitHub (Settings → Secrets and variables → Actions)
 
@@ -92,7 +95,7 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 |---|---|
 | `VK_TOKEN` | Ключ доступа сообщества |
 | `VK_GROUP_ID` | Числовой ID сообщества |
-| `VK_TOKEN_USER` | Пользовательский токен (картинки) |
+| `VK_TOKEN_USER` | Пользовательский токен (`vk2.a...` или `vk1.a...`, картинки/опросы) |
 | `VK_ADMIN_ID` | ID админа для алертов ВК |
 | `VK_REFRESH_TOKEN` | Refresh-токен VK ID |
 | `VK_DEVICE_ID` | Device ID |
@@ -113,25 +116,36 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 ## Ленты раздач и источники
 
 - LootScraper (Epic, itch.io, GOG, Humble, Steam), VGTimes, PS Plus.
-- **GamerPower API:** поиск мобильных и ПК раздач (`pc`, `steam`, `epic-games-store`, `ubisoft`, `gog`, `itchio`). Если платформа отдаёт 404/не список — бот пишет `[warn]` и продолжает.
+- **GamerPower API:** поиск мобильных и ПК раздач (`pc`, `steam`, `epic-games-store`, `ubisoft`, `gog`, `itchio`). При 404/не-список — `[warn]` и продолжение.
 - **Извлечение нескольких ссылок:** если в статье упоминается несколько игр, бот вытаскивает все ссылки списком, первую ставит превью.
 - **Редиректы:** бот разворачивает редиректы GamerPower на прямые ссылки Epic/Steam.
 - **itch.io:** жесткий фильтр (маркеры `free`, `100% off`, отсев `asset`, `nsfw`, `template` и т.п.).
-- **CheapShark API:** скидки в GOG/Epic/Humble/Fanatical и др. Порог `70%`, до 2 постов. В v5.18.4 параметр `savings=` убран из URL (фильтр идёт в Python), timeout увеличен до 30 с, используются браузерные заголовки. Отключить: `ENABLE_CHEAPSHARK=0`.
-- **VK Play:** парсер скидок и бесплатных игр. С v5.18.4 выключен по умолчанию (`ENABLE_VKPLAY=0`), включить: `ENABLE_VKPLAY=1`.
+- **CheapShark API:** скидки в GOG/Epic/Humble/Fanatical и др. Порог `70%`, до 2 постов, браузерные заголовки; `savings=` из URL убран, timeout 30 с. При 400 от Cloudflare просто пропускается. Отключить: `ENABLE_CHEAPSHARK=0`.
+- **VK Play:** парсер скидок/бесплатных игр. По умолчанию выключен (`ENABLE_VKPLAY=0`), т.к. API отдаёт 404/не-JSON. Включить: `ENABLE_VKPLAY=1`.
 - **Steam Search HTML:** `_merge_steam_search_games` обходит лимит `featuredcategories` (10 specials/регион), догружая `/search/results/?specials=1&category1=998&cc=ru&l=russian&infinite=1`.
 - **DLC и издания:** `fetch_steam_extra_deals` — скидки ≥70% на DLC (`21`) и издания (`996`), `count=30`, `cc=ru&l=russian`. До 1 поста за прогон.
 
 ## Скидки Steam
 
 - Регионы: RU, KZ, US. `STEAM_MIN_DISCOUNT = 50`.
-- **Smart Discount:** 50–60% проходят только для игр с рейтингом 90%+ и 80%+. Для остальных порог 70%. (Пример из лога: `Rust` 50% при 87% и `GTA V` 50% при 85% корректно отсеиваются).
+- **Smart Discount:** 50–60% проходят только для игр с рейтингом 90%+ и 80%+. Для остальных порог 70%. (В логах: `Rust` 50% при 87% и `GTA V` 50% при 85% корректно отсеиваются).
 - **Price History (v5.18.2):** бот запоминает минимальную цену в `bot.db` и ставит бейдж **«🔥 Исторический минимум!»** только при строгом снижении (`<`). Цена `0` (100%) учитывается (`is not None`).
 - **VK Polls:** опрос «Берём эту игру?» для скидок.
 - **Рейтинг:** каскад (Web API → appreviews → HTML с куками → SteamSpy). Кэш 7 дней.
 - **Брендинг:** градиент, плашка скидки, название, логотип.
-- **Коллаж 2×2:** `make_collage` для сборок из нескольких раздач (до 4 обложек).
-- Пропуск уже опубликованных `steam:<appid>` явно логируется (`[skip] ... уже в seen`, v5.18.3).
+- Пропуск уже опубликованных `steam:<appid>` явно логируется (`[skip] ... уже в seen`).
+
+## Картинки и ВК-галерея (v5.18.7)
+
+- **Одиночные посты (deal / mystery / 1 игра):** одна брендированная обложка → `photos.getWallUploadServer` + `saveWallPhoto` (через `VK_TOKEN_USER`), fallback на `messages`-загрузку.
+- **Сборки 2+ игр (`giveaway_group`):**
+  - для каждой игры скачивается/брендируется отдельная обложка (если нет `image_url` — генерируется заглушка с названием);
+  - каждая загружается отдельно;
+  - в `wall.post` уходит строка `attachments=photo1,photo2,...,poll...` — ВК показывает **сетку/слайдер** под текстом;
+  - лимит ВК — 10 вложений; у нас максимум 5 игр + 1 опрос = 6.
+- **Коллаж (`make_collage`)** оставлен в коде, но для ВК больше не вызывается.
+- **`vk2.a` vs `vk1.a`:** если `VK_TOKEN_USER` (`vk2.a...`) не может загрузить фото на стену (`photo is undefined` / `Invalid hash`), бот автоматически пробует `VK_TOKEN` (`vk1.a...`) и messages-загрузку (`photo-..._...`). Это штатный fallback; пост выходит с фото.
+- **Обложки на диске:** `save_cover` сохраняет первую обложку поста в `static/covers/<post_id>.jpg`; `cleanup_orphan_covers` чистит лишние.
 
 ## Дедупликация
 
@@ -187,7 +201,7 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 
 - `python diag.py` — почему бот не берёт игры (`in-seen`, `old`, `no-rubric-match`).
 - `python dashboard.py` — админ-панель на `http://localhost:5000`.
-- `pytest test_bot.py -v` — **15 тестов**: `extract_deadline`, `clean_title`, `fmt_price`, `is_free_weekend`, `SeenDB`, TTL, `build_deal_post`, `all_links`, weekend CTA + хэштег, RSS, `giveaway_title_key`, `backfill_giveaway_titles`, `_tg_escape`, `_parse_price_to_cents`.
+- `pytest test_bot.py -v` — **15 тестов**.
 - Локальный `python vk_giveaways_bot.py --dry-run` без токенов ВК — нормально: в логе будет `invalid access_token (4)` и сокращение через `is.gd`.
 
 ## История версий (сокращенно)
@@ -201,21 +215,24 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 - **v5.14.5** — Фикс `user_token` в `publish`.
 - **v5.14.6** — HTML в Telegram, ссылки в TG.
 - **v5.14.7** — Ссылки возвращены в текст постов ВК.
-- **v5.18.0** — Steam Search HTML, DLC/издания, CheapShark, дедуп 100% Steam↔раздачи, коллаж 2×2, `_tg_escape`, `cleanup_orphan_covers`, TG-алерты в лаунчере, расширенный healthcheck, `ENABLE_VKPLAY`/`ENABLE_CHEAPSHARK`, 15 тестов.
-- **v5.18.1** — Альбомы Telegram (`images_urls`) для сборок; обновлён `notify_tg.py` (multi-chat, threads, кнопка «Забрать игру», caption overflow) и `dashboard.py` (health, логи, dispatch, preview, covers, seen delete).
+- **v5.18.0** — Steam Search HTML, DLC/издания, CheapShark, дедуп 100%, коллаж, `_tg_escape`, `cleanup_orphan_covers`, TG-алерты в лаунчере, расширенный healthcheck, `ENABLE_VKPLAY`/`ENABLE_CHEAPSHARK`, 15 тестов.
+- **v5.18.1** — Альбомы Telegram (`images_urls`); обновлены `notify_tg.py` и `dashboard.py`.
 - **v5.18.2** — Фикс «Исторического минимума»: строгое `<` и учёт цены `0`.
-- **v5.18.3** — CheapShark: браузерные заголовки (`STEAM_UA`, `Accept: application/json`); Steam: явный лог `[skip] ... уже в seen`.
-- **v5.18.4** — GamerPower: `itch.io` → `itchio` (фикс 404); CheapShark: убран `savings=` из URL, timeout 30 с; `ENABLE_VKPLAY` по умолчанию `0` (API VK Play недоступен).
+- **v5.18.3** — CheapShark: браузерные заголовки; Steam: лог `[skip] ... уже в seen`.
+- **v5.18.4** — GamerPower: `itchio` (фикс 404); CheapShark: убран `savings=`, timeout 30 с; `ENABLE_VKPLAY=0` по умолчанию.
+- **v5.18.5** — `upload_photo`: разрешён `vk2.a...` для wall-загрузки; `create_vk_poll`: компактный JSON.
+- **v5.18.6** — `create_vk_poll`: `answers` как JSON-массив строк `["Да","Нет","Уже есть"]`.
+- **v5.18.7** — ВК-галерея для сборок: отдельная обложка на каждую игру, `attachments=photo1,photo2,...` → сетка/слайдер. Коллаж для ВК больше не используется.
 
 ## Известные особенности и риски
 
-- **ВК требует верификацию (Business ID)** для загрузки фото и опросов. Бот откатывается на текст.
-- **User Token ВК заблокирован** для постинга (`Method is not available`). Постинг идёт через токен сообщества.
-- **403 от сайтов-источников:** бот пропускает статью/картинку и генерирует заглушку, не падает.
-- **CheapShark** может отдавать `timed out` (сеть/Cloudflare на стороне раннера). Не критично; при желании `ENABLE_CHEAPSHARK=0`.
-- **VK Play** эндпоинты отдают не-JSON/404 — с v5.18.4 выключен по умолчанию (`ENABLE_VKPLAY=0`).
-- **LootScraper-фиды** (steam/humble/gog/itch) периодически пустые — это не ошибка бота.
-- **`vk.cc` (`utils.getShortLink`)** требует scope `shorten`; в текущих скоупах его нет, поэтому используется fallback `is.gd`.
+- **ВК требует верификацию (Business ID)** для загрузки фото и опросов.
+- **VK ID-токен `vk2.a...`** может не проходить `photos.saveWallPhoto` / `saveMessagesPhoto` (`photo is undefined` / `Invalid hash`) — бот откатывается на токен сообщества и messages-загрузку.
+- **`polls.create`:** если опрос не создаётся (`should be at least one answer` / `Access denied`) — у токена нет scope `polls` или метод недоступен для профиля; пост выходит без опроса, это не критично.
+- **CheapShark** может отдавать `400 Bad Request` с IP GitHub Actions (Cloudflare). Не критично; можно `ENABLE_CHEAPSHARK=0`.
+- **VK Play** API отдаёт не-JSON/404 — по умолчанию выключен (`ENABLE_VKPLAY=0`).
+- **LootScraper-фиды** (steam/humble/gog/itch) периодически пустые.
+- **`vk.cc`** требует scope `shorten`; иначе fallback `is.gd`.
 - **`GH_PAT` истекает 08.07.2027** — продлить заранее.
 - **`bot.log` в `.gitignore`** — не коммитится, но healthcheck читает его на раннере.
 
@@ -225,11 +242,13 @@ VK ID выдаёт access-токен, привязанный к IP. Запуск
 - [x] Дашборд (v5.18.1).
 - [x] GamerPower и RSS.
 - [x] История цен и опросы.
-- [x] CheapShark, Steam Search HTML, DLC/издания, коллаж, дедуп 100%, `_tg_escape`, альбомы TG.
-- [x] Фикс `itchio` в GamerPower, чистка CheapShark URL, отключение VK Play по умолчанию (v5.18.4).
+- [x] CheapShark, Steam Search HTML, DLC/издания, дедуп 100%, `_tg_escape`, альбомы TG.
+- [x] Фикс `itchio`, чистка CheapShark URL, отключение VK Play (v5.18.4).
+- [x] Wall-загрузка через `vk2.a...`, фикс poll JSON (v5.18.5–v5.18.6).
+- [x] ВК-галерея (сетка/слайдер) для сборок (v5.18.7).
 - [ ] Продлить `GH_PAT` до 08.07.2027.
-- [ ] Следить за постами в ВК (при ограничениях прав посты выходят текстом).
-- [ ] (Опц.) Добавить `shorten` в `get_token.py`, если нужен именно `vk.cc` вместо `is.gd`.
+- [ ] (Опц.) Добавить `shorten` в `get_token.py`, если нужен именно `vk.cc`.
+- [ ] (Опц.) Разобраться с `polls.create` под `vk2.a` (scope `polls` / доступ метода).
 
 ## План «Б» (если ротация сломается)
 
