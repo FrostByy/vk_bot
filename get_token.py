@@ -16,10 +16,8 @@ import urllib.request
 
 CLIENT_ID = "54876735"
 REDIRECT_URI = "https://example.com/auth"
-SCOPES = "wall photos groups offline"     # offline = токен без срока жизни
+SCOPES = "wall photos groups polls offline"
 PKCE_FILE = "pkce.json"
-
-# SSL_CONTEXT удален: проверка сертификатов id.vk.com обязательна.
 
 
 def print_id_url(prompt: str):
@@ -81,7 +79,6 @@ def stage_exchange():
         headers={"Content-Type": "application/json"},
     )
     try:
-        # context=SSL_CONTEXT удален — используется безопасное соединение по умолчанию
         with urllib.request.urlopen(req, timeout=30) as r:
             resp = json.loads(r.read())
     except urllib.error.HTTPError as e:
@@ -90,11 +87,11 @@ def stage_exchange():
 
     print(json.dumps(resp, indent=2, ensure_ascii=False))
     if "access_token" in resp:
-        print("\n" + "="*50)
+        print("\n" + "=" * 50)
         print("УСПЕХ! СОХРАНИТЕ ЭТИ ДАННЫЕ В GITHUB SECRETS:")
-        print("="*50)
+        print("=" * 50)
         print(f"\n1. VK_TOKEN_USER (пользовательский токен):\n{resp['access_token']}")
-        
+
         if "refresh_token" in resp:
             print(f"\n2. VK_REFRESH_TOKEN (для авто-обновления):\n{resp['refresh_token']}")
         if device_id:

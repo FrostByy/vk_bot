@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VK Giveaways Bot v5.18.7 — публикует бесплатные игры И скидки Steam в сообщество ВК.
+VK Giveaways Bot v5.18.8 — публикует бесплатные игры И скидки Steam в сообщество ВК.
 
 Начиная с v5.18.0:
 1. Steam Search HTML (_merge_steam_search_games) — обходит лимит featuredcategories 10 specials/регион.
@@ -38,8 +38,15 @@ v5.18.6:
 v5.18.7:
 19. ВК-галерея для сборок: для giveaway_group из 2+ игр загружается отдельная
     обложка на каждую игру, в wall.post передаётся строка photo1,photo2,... —
-    ВК показывает сетку/слайдер. Опрос добавляется к тем же вложениям.
-    Коллаж для ВК больше не используется (оставлен как функция).
+    ВК показывает сетку/слайдер.
+
+v5.18.8:
+20. upload_photo: ретраи wall-загрузки (VK код 10 / пустой photo), убран
+    ложный fallback через saveMessagesPhoto (messages-фото не показываются на стене).
+21. Fallback загрузки обложек в фотоальбом сообщества (photos.getUploadServer +
+    photos.save) через токен сообщества/пользователя.
+22. Для сборок 2+ игр: если отдельные обложки не загрузились на стену —
+    генерируется fallback-коллаж из уже скачанных обложек и грузится через wall/альбом.
 """
 
 import os
@@ -1705,6 +1712,37 @@ def make_collage(items, discount_text="FREE"):
     return brand_image(buf.getvalue(), f"Подборка | {len(items)} игр", discount_text)
 
 
+def make_collage_from_blobs(blobs, discount_text="FREE"):
+    """Коллаж 2×2 из уже скачанных/забрендированных обложек (bytes)."""
+    try:
+        from PIL import Image
+    except Exception as e:
+        log(f"[warn] make_collage_from_blobs: {e}")
+        return b""
+
+    imgs = []
+    for b in (blobs or [])[:4]:
+        try:
+            imgs.append(Image.open(io.BytesIO(b)).convert("RGBA"))
+        except Exception:
+            pass
+    if len(imgs) < 2:
+        return b""
+
+    cell_w, cell_h = 400, 225
+    canvas = Image.new("RGBA", (cell_w * 2, cell_h * 2), (18, 20, 30, 255))
+    for i, im in enumerate(imgs[:4]):
+        im.thumbnail((cell_w, cell_h), Image.Resampling.LANCZOS)
+        x = (i % 2) * cell_w + (cell_w - im.width) // 2
+        y = (i // 2) * cell_h + (cell_h - im.height) // 2
+        canvas.paste(im, (x, y))
+
+    buf = io.BytesIO()
+    canvas.convert("RGB").save(buf, "JPEG", quality=90)
+    log(f"[ok] fallback-коллаж из {len(imgs)} обложек")
+    return brand_image(buf.getvalue(), f"Подборка | {len(blobs)} игр", discount_text)
+
+
 def brand_image(img_bytes, title, discount_text):
     try:
         from PIL import Image, ImageDraw, ImageFont
@@ -1900,6 +1938,142 @@ def _upload_photo_via_messages(token, group_id, image):
     raise RuntimeError("saveMessagesPhoto вернул пустой список")
 
 
+GROUP_ALBUM_FILE = "group_album_id.txt"
+_group_album_cache = None
+
+
+def get_group_album_id(token, group_id):
+    """Возвращает ID фотоальбома 'Bot Covers' в сообществе (создаёт при необходимости)."""
+    global _group_album_cache
+    if _group_album_cache:
+        return _group_album_cache
+
+    if os.path.exists(GROUP_ALBUM_FILE):
+        try:
+            with open(GROUP_ALBUM_FILE, encoding="utf-8") as f:
+                raw = f.read().strip()
+            if raw.isdigit():
+                _group_album_cache = int(raw)
+                return _group_album_cache
+        except Exception:
+            pass
+
+    # попробуем найти существующий альбом
+    try:
+        res = vk_api("photos.getAlbums", token, group_id=int(group_id), album_ids="")
+        items = []
+        if isinstance(res, dict):
+            items = res.get("items") or []
+        elif isinstance(res, list):
+            items = res
+        for a in items:
+            if (a.get("title") or "").strip().lower() == "bot covers":
+                aid = a.get("id")
+                if aid:
+                    _group_album_cache = int(aid)
+                    try:
+                        with open(GROUP_ALBUM_FILE, "w", encoding="utf-8") as f:
+                            f.write(str(aid))
+                    except Exception:
+                        pass
+                    return _group_album_cache
+    except Exception as e:
+        log(f"[warn] photos.getAlbums: {e}")
+
+    # создадим новый альбом
+    try:
+        created = vk_api("photos.createAlbum", token,
+                         group_id=int(group_id),
+                         title="Bot Covers")
+        aid = created.get("id") if isinstance(created, dict) else None
+        if aid:
+            _group_album_cache = int(aid)
+            try:
+                with open(GROUP_ALBUM_FILE, "w", encoding="utf-8") as f:
+                    f.write(str(aid))
+            except Exception:
+                pass
+            log(f"[ok] создан альбом 'Bot Covers' (id={aid})")
+            return _group_album_cache
+    except Exception as e:
+        log(f"[warn] photos.createAlbum: {e}")
+
+    return None
+
+
+def _upload_wall_once(token, group_id, image):
+    resp = vk_api("photos.getWallUploadServer", token, group_id=int(group_id))
+    upload_url = resp.get("upload_url")
+    if not upload_url:
+        raise RuntimeError("getWallUploadServer не вернул upload_url")
+
+    body, boundary = build_multipart("photo", "cover.jpg", image)
+    req = urllib.request.Request(upload_url, data=body, headers={
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "User-Agent": UA,
+    })
+    with urllib.request.urlopen(req, timeout=60) as r:
+        up = json.loads(r.read())
+
+    if "error" in up:
+        raise RuntimeError(f"upload server error: {up['error']}")
+
+    photo = up.get("photo")
+    hash_ = up.get("hash")
+    if (not photo) or str(photo).strip() in ("", "[]", "null") or not hash_:
+        raise RuntimeError(f"upload server: пустые photo/hash: {up}")
+
+    saved = vk_api("photos.saveWallPhoto", token, group_id=int(group_id),
+                   server=up.get("server"), photo=photo, hash=hash_)
+    if not saved:
+        raise RuntimeError("saveWallPhoto вернул пустой список")
+
+    p = saved[0]
+    return f"photo{p['owner_id']}_{p['id']}"
+
+
+def _upload_via_group_album(token, group_id, image):
+    album_id = get_group_album_id(token, group_id)
+    if not album_id:
+        raise RuntimeError("не удалось получить album_id")
+
+    resp = vk_api("photos.getUploadServer", token,
+                  group_id=int(group_id), album_id=int(album_id))
+    upload_url = resp.get("upload_url")
+    if not upload_url:
+        raise RuntimeError("getUploadServer не вернул upload_url")
+
+    body, boundary = build_multipart("file", "cover.jpg", image)
+    req = urllib.request.Request(upload_url, data=body, headers={
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "User-Agent": UA,
+    })
+    with urllib.request.urlopen(req, timeout=60) as r:
+        up = json.loads(r.read())
+
+    if "error" in up:
+        raise RuntimeError(f"album upload server error: {up['error']}")
+
+    photos_list = up.get("photos_list")
+    hash_ = up.get("hash")
+    server = up.get("server")
+    aid = up.get("aid") or album_id
+    if not photos_list or not hash_ or not server:
+        raise RuntimeError(f"album upload server неполные данные: {up}")
+
+    saved = vk_api("photos.save", token,
+                   group_id=int(group_id),
+                   album_id=int(aid),
+                   server=server,
+                   photos_list=photos_list,
+                   hash=hash_)
+    if not saved:
+        raise RuntimeError("photos.save вернул пустой список")
+
+    p = saved[0]
+    return f"photo{p['owner_id']}_{p['id']}"
+
+
 def upload_photo(token, group_id, image, fallback_token=""):
     tokens = []
     for t in (token, fallback_token):
@@ -1910,34 +2084,28 @@ def upload_photo(token, group_id, image, fallback_token=""):
         log("[warn] нет подходящего токена для загрузки фото")
         return ""
 
+    # 1) wall-загрузка с ретраями (VK иногда возвращает пустой photo / код 10)
     for t in tokens:
-        try:
-            resp = vk_api("photos.getWallUploadServer", t, group_id=int(group_id))
-            body, boundary = build_multipart("photo", "cover.jpg", image)
-            req = urllib.request.Request(resp["upload_url"], data=body, headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": UA,
-            })
-            with urllib.request.urlopen(req, timeout=60) as r:
-                up = json.loads(r.read())
-            saved = vk_api("photos.saveWallPhoto", t, group_id=int(group_id),
-                           server=up["server"], photo=up["photo"], hash=up["hash"])
-            if saved:
-                p = saved[0]
-                att = f"photo{p['owner_id']}_{p['id']}"
+        for attempt in (1, 2, 3):
+            try:
+                att = _upload_wall_once(t, group_id, image)
                 log(f"[ok] картинка загружена (wall): {att}")
                 return att
-            log("[warn] saveWallPhoto вернул пустой список")
-        except Exception as e:
-            log(f"[warn] wall-загрузка не удалась (токен {t[:6]}...): {e}")
+            except Exception as e:
+                log(f"[warn] wall-загрузка не удалась (токен {t[:6]}..., попытка {attempt}/3): {e}")
+                if attempt < 3:
+                    time.sleep(1.5 * attempt)
 
+    # 2) fallback: альбом сообщества (фото из альбома можно крепить к стене)
+    for t in tokens:
         try:
-            att = _upload_photo_via_messages(t, group_id, image)
-            log(f"[ok] картинка загружена (messages): {att}")
+            att = _upload_via_group_album(t, group_id, image)
+            log(f"[ok] картинка загружена (album): {att}")
             return att
         except Exception as e:
-            log(f"[warn] messages-загрузка не удалась (токен {t[:6]}...): {e}")
+            log(f"[warn] album-загрузка не удалась (токен {t[:6]}...): {e}")
 
+    log("[warn] не удалось загрузить картинку ни на стену, ни в альбом — пост выйдет без фото")
     return ""
 
 
@@ -2756,7 +2924,6 @@ def main():
         group_photo_blobs = []
         group_photo_urls = []
 
-        # v5.18.7: для сборок 2+ игр — отдельная брендированная обложка на каждую
         if kind == "giveaway_group" and len(items) > 1:
             for it in items:
                 iu = (it.get("image_url") or "").strip()
@@ -2857,9 +3024,23 @@ def main():
                     )
                     if att:
                         atts.append(att)
-                if atts:
+                if len(atts) >= 2:
                     photo_att = ",".join(atts)
                     log(f"[ok] загружено обложек для галереи: {len(atts)}")
+                elif len(atts) == 1:
+                    photo_att = atts[0]
+                    log("[info] загружена только 1 обложка — пост с одиночным фото")
+                else:
+                    log("[warn] отдельные обложки не загрузились — пробую коллаж")
+                    collage = make_collage_from_blobs(group_photo_blobs, discount_text)
+                    if collage:
+                        photo_att = upload_photo(
+                            user_token or token, group_id, collage,
+                            fallback_token=token if user_token else "",
+                        )
+                        if photo_att:
+                            log("[ok] fallback: коллаж вместо сетки")
+
             if not photo_att and img_bytes:
                 photo_att = upload_photo(
                     user_token or token,
@@ -2867,6 +3048,9 @@ def main():
                     img_bytes,
                     fallback_token=token if user_token else "",
                 )
+
+            if not photo_att:
+                log("[warn] фото не прикреплено к посту (не удалось загрузить ни обложку, ни коллаж)")
 
         try:
             pid, in_schedule = publish(token, group_id, text, link, photo_att, poll_att,
