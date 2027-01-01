@@ -1331,6 +1331,9 @@ def _fetch_steam_rating_uncached(appid):
 
 
 def fetch_steam_rating(appid, cache):
+    if cache is None:
+        return _fetch_steam_rating_uncached(appid)
+
     now = datetime.now(timezone.utc)
     if str(appid) in cache:
         cached = cache[str(appid)]
@@ -1345,7 +1348,7 @@ def fetch_steam_rating(appid, cache):
 
     pct, desc, total = _fetch_steam_rating_uncached(appid)
 
-    if pct is not None and cache is not None:
+    if pct is not None:
         cache[str(appid)] = {
             "pct": pct,
             "desc": desc,
@@ -1353,6 +1356,7 @@ def fetch_steam_rating(appid, cache):
             "updated": now.isoformat(timespec="seconds"),
         }
     return pct, desc, total
+
 
 
 def fetch_steam_deals(regions, min_discount, limit, seen, cache=None):
